@@ -21,8 +21,24 @@ Prebuilt
 ---
 
 Experimental prebuilt 64-bit Windows plugin is available. You still require the
-official [GStreamer run-time] (MinGW version) to be installed. Make sure the
-run-time `bin` path is added to Windows's `PATH` environment.
+official [GStreamer run-time] (MinGW version) to be installed. The Windows
+package contains both `obs-gstreamer.dll` and `obs-gstreamer-core.bin`; both
+files from the same package must be copied to OBS's `obs-plugins/64bit`
+directory.
+
+The GStreamer installer normally sets
+`GSTREAMER_1_0_ROOT_MINGW_X86_64`, which the plugin uses to register the
+run-time DLL directory explicitly. This is compatible with the restricted DLL
+search policy used by OBS 32.2 and newer, and does not require adding GStreamer
+to `PATH`.
+
+For a nonstandard or portable GStreamer installation, set
+`OBS_GSTREAMER_BIN` to the full path of its `bin` directory before starting
+OBS. For example:
+
+```
+set OBS_GSTREAMER_BIN=D:\apps\gstreamer\bin
+```
 
 Experimental prebuilt macOS plugin available. You still require the GStreamer
 run-time installed via [Macports] (not Homebrew).

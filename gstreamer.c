@@ -21,9 +21,21 @@
 #include <obs/obs-module.h>
 #include <gst/gst.h>
 
+#ifdef _WIN32
+#include "windows-bootstrap-abi.h"
+#endif
+
 extern const char *obs_gstreamer_version;
 
 OBS_DECLARE_MODULE()
+
+#ifdef _WIN32
+MODULE_EXPORT uint32_t obs_gstreamer_core_abi(void);
+uint32_t obs_gstreamer_core_abi(void)
+{
+	return OBS_GSTREAMER_CORE_ABI;
+}
+#endif
 
 // gstreamer-source.c
 extern const char *gstreamer_source_get_name(void *type_data);
@@ -80,7 +92,15 @@ extern obs_properties_t *gstreamer_output_get_properties(void *data);
 
 bool obs_module_load(void)
 {
+	GError *error = NULL;
 	guint major, minor, micro, nano;
+
+	if (!gst_init_check(NULL, NULL, &error)) {
+		blog(LOG_ERROR, "[obs-gstreamer] failed to initialize GStreamer: %s",
+		     error ? error->message : "unknown error");
+		g_clear_error(&error);
+		return false;
+	}
 
 	gst_version(&major, &minor, &micro, &nano);
 
@@ -209,8 +229,6 @@ bool obs_module_load(void)
 	};
 
 	obs_register_output(&output_info);
-
-	gst_init(NULL, NULL);
 
 	return true;
 }

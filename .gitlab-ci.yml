@@ -156,9 +156,13 @@ windows:
     - meson --buildtype release --cross-file cross.txt -Dpkg_config_path=/c/gstreamer/1.0/x86_64/lib/pkgconfig/ windows
     - ln -s /c/ "windows/c:"
     - ninja -C windows
+    - test -f windows/obs-gstreamer.dll
+    - test -f windows/obs-gstreamer-core.bin
+    - if x86_64-w64-mingw32-objdump -p windows/obs-gstreamer.dll | grep -Eiq 'DLL Name:[[:space:]]+(libgst|libglib|libgobject)'; then echo "Bootstrap must not import GStreamer"; exit 1; fi
   artifacts:
     paths:
       - windows/obs-gstreamer.dll
+      - windows/obs-gstreamer-core.bin
     expire_in: 1 day
 
 obs-gstreamer:
@@ -174,3 +178,4 @@ obs-gstreamer:
       - linux/obs-gstreamer.so
       - macos/obs-gstreamer.plugin
       - windows/obs-gstreamer.dll
+      - windows/obs-gstreamer-core.bin
