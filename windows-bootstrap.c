@@ -25,14 +25,20 @@
  * directories and only then loads the GStreamer-linked implementation.
  */
 
+#define COBJMACROS
 #define WIN32_LEAN_AND_MEAN
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0602
 #endif
 #include <windows.h>
+#include <objbase.h>
+#include <shobjidl.h>
+#include <sys/stat.h>
 #include <winreg.h>
 
 #include <obs/obs-module.h>
+#include <obs/util/config-file.h>
+#include <obs/util/platform.h>
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -48,7 +54,11 @@
 #define OBS_GSTREAMER_CORE_FILE_A "obs-gstreamer-core.bin"
 #define OBS_GSTREAMER_BIN_ENV L"OBS_GSTREAMER_BIN"
 #define GSTREAMER_ROOT_ENV L"GSTREAMER_1_0_ROOT_MINGW_X86_64"
-#define PATH_BUFFER_SIZE 32768
+#define RUNTIME_CONFIG_FILE "runtime.ini"
+#define RUNTIME_CONFIG_SECTION "Runtime"
+#define RUNTIME_CONFIG_PATH "Path"
+#define RUNTIME_CONFIG_RELATIVE "RelativeToOBSRoot"
+#define PATH_BUFFER_SIZE 1024
 
 typedef void (*core_set_pointer_t)(obs_module_t *module);
 typedef bool (*core_load_t)(void);
@@ -56,11 +66,19 @@ typedef void (*core_unload_t)(void);
 typedef uint32_t (*core_ver_t)(void);
 typedef uint32_t (*core_abi_t)(void);
 typedef void (*blogva_t)(int log_level, const char *format, va_list args);
+typedef void (*obs_frontend_cb_t)(void *private_data);
+typedef void (*obs_frontend_add_tools_menu_item_t)(const char *name, obs_frontend_cb_t callback,
+						    void *private_data);
+typedef void *(*obs_frontend_get_main_window_handle_t)(void);
 
 static HMODULE core_module;
 static core_unload_t core_unload;
 static DLL_DIRECTORY_COOKIE gstreamer_directory_cookie;
 static HMODULE gstreamer_modules[7];
+static obs_frontend_get_main_window_handle_t get_main_window_handle;
+static wchar_t active_runtime_root[PATH_BUFFER_SIZE];
+static bool core_ready;
+static bool tools_menu_registered;
 
 static const wchar_t *gstreamer_module_names[] = {
 	L"libglib-2.0-0.dll",      L"libgobject-2.0-0.dll", L"libgstapp-1.0-0.dll",
@@ -137,6 +155,100 @@ static bool join_path(wchar_t *destination, size_t destination_size, const wchar
 	return true;
 }
 
+static bool is_absolute_path(const wchar_t *path)
+{
+	size_t length;
+
+	if (!path || !*path)
+		return false;
+	length = wcslen(path);
+
+	return ((length >= 3 &&
+		 ((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z')) &&
+		 path[1] == L':' && (path[2] == L'\\' || path[2] == L'/')) ||
+		(length >= 2 && path[0] == L'\\' && path[1] == L'\\'));
+}
+
+static void trim_trailing_separators(wchar_t *path)
+{
+	size_t length = wcslen(path);
+
+	while (length > 3 && (path[length - 1] == L'\\' || path[length - 1] == L'/'))
+		path[--length] = L'\0';
+}
+
+static bool canonicalize_absolute_path(const wchar_t *candidate, wchar_t *full_path, size_t full_path_size)
+{
+	DWORD length;
+
+	if (!is_absolute_path(candidate))
+		return false;
+
+	length = GetFullPathNameW(candidate, (DWORD)full_path_size, full_path, NULL);
+	if (!length || length >= full_path_size)
+		return false;
+
+	trim_trailing_separators(full_path);
+	return true;
+}
+
+static bool remove_last_path_component(wchar_t *path)
+{
+	wchar_t *last_backslash;
+	wchar_t *last_slash;
+	wchar_t *separator;
+
+	trim_trailing_separators(path);
+	last_backslash = wcsrchr(path, L'\\');
+	last_slash = wcsrchr(path, L'/');
+	separator = last_backslash;
+	if (!separator || (last_slash && last_slash > separator))
+		separator = last_slash;
+	if (!separator)
+		return false;
+
+	if (separator == path + 2 && path[1] == L':')
+		separator[1] = L'\0';
+	else
+		*separator = L'\0';
+
+	return true;
+}
+
+static bool get_obs_root(wchar_t *obs_root, size_t obs_root_size)
+{
+	DWORD length = GetModuleFileNameW(NULL, obs_root, (DWORD)obs_root_size);
+
+	if (!length || length >= obs_root_size)
+		return false;
+
+	/* ...\\bin\\64bit\\obs64.exe -> the portable/install root. */
+	return remove_last_path_component(obs_root) && remove_last_path_component(obs_root) &&
+	       remove_last_path_component(obs_root);
+}
+
+static bool path_is_within(const wchar_t *parent, const wchar_t *path)
+{
+	size_t parent_length = wcslen(parent);
+
+	if (_wcsnicmp(parent, path, parent_length) != 0)
+		return false;
+
+	return path[parent_length] == L'\0' || path[parent_length] == L'\\' || path[parent_length] == L'/';
+}
+
+static bool path_is_directory(const wchar_t *path)
+{
+	DWORD attributes = GetFileAttributesW(path);
+	return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+static bool path_is_file(const wchar_t *path)
+{
+	DWORD attributes = GetFileAttributesW(path);
+	return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
 static bool runtime_exists(const wchar_t *bin_path)
 {
 	wchar_t module_path[PATH_BUFFER_SIZE];
@@ -156,34 +268,115 @@ static bool runtime_exists(const wchar_t *bin_path)
 static bool normalize_runtime_bin(const wchar_t *candidate, wchar_t *bin_path, size_t bin_path_size)
 {
 	wchar_t full_path[PATH_BUFFER_SIZE];
-	DWORD length;
 
 	if (!candidate || !*candidate)
 		return false;
 
-	if (!(((candidate[0] >= L'A' && candidate[0] <= L'Z') ||
-	       (candidate[0] >= L'a' && candidate[0] <= L'z')) &&
-	      candidate[1] == L':' && (candidate[2] == L'\\' || candidate[2] == L'/')))
-		return false;
-
-	length = GetFullPathNameW(candidate, PATH_BUFFER_SIZE, full_path, NULL);
-	if (!length || length >= PATH_BUFFER_SIZE || !runtime_exists(full_path))
+	if (!canonicalize_absolute_path(candidate, full_path, PATH_BUFFER_SIZE) || !runtime_exists(full_path))
 		return false;
 
 	return copy_path(bin_path, bin_path_size, full_path);
 }
 
-static bool try_runtime_root(const wchar_t *root_path, wchar_t *bin_path, size_t bin_path_size)
+static bool try_runtime_root_direct(const wchar_t *candidate_path, wchar_t *root_path, size_t root_path_size,
+				    wchar_t *bin_path, size_t bin_path_size)
 {
+	wchar_t full_path[PATH_BUFFER_SIZE];
 	wchar_t candidate[PATH_BUFFER_SIZE];
+	const wchar_t *leaf;
+	wchar_t *last_backslash;
+	wchar_t *last_slash;
 
-	if (normalize_runtime_bin(root_path, bin_path, bin_path_size))
-		return true;
-
-	if (!join_path(candidate, PATH_BUFFER_SIZE, root_path, L"bin"))
+	if (!canonicalize_absolute_path(candidate_path, full_path, PATH_BUFFER_SIZE))
 		return false;
 
-	return normalize_runtime_bin(candidate, bin_path, bin_path_size);
+	if (normalize_runtime_bin(full_path, bin_path, bin_path_size)) {
+		if (!copy_path(root_path, root_path_size, full_path))
+			return false;
+
+		last_backslash = wcsrchr(root_path, L'\\');
+		last_slash = wcsrchr(root_path, L'/');
+		leaf = last_backslash;
+		if (!leaf || (last_slash && last_slash > leaf))
+			leaf = last_slash;
+		leaf = leaf ? leaf + 1 : root_path;
+		if (_wcsicmp(leaf, L"bin") == 0 && !remove_last_path_component(root_path))
+			return false;
+		return true;
+	}
+
+	if (!join_path(candidate, PATH_BUFFER_SIZE, full_path, L"bin") ||
+	    !normalize_runtime_bin(candidate, bin_path, bin_path_size))
+		return false;
+
+	return copy_path(root_path, root_path_size, full_path);
+}
+
+static bool try_runtime_root(const wchar_t *candidate_path, wchar_t *root_path, size_t root_path_size,
+			     wchar_t *bin_path, size_t bin_path_size)
+{
+	wchar_t installer_layout[PATH_BUFFER_SIZE];
+
+	if (try_runtime_root_direct(candidate_path, root_path, root_path_size, bin_path, bin_path_size))
+		return true;
+
+	/* The official installer places its relocatable tree below this suffix. */
+	if (!join_path(installer_layout, PATH_BUFFER_SIZE, candidate_path, L"1.0\\mingw_x86_64"))
+		return false;
+
+	return try_runtime_root_direct(installer_layout, root_path, root_path_size, bin_path, bin_path_size);
+}
+
+enum runtime_validation_result {
+	RUNTIME_VALID,
+	RUNTIME_FILE_MISSING,
+	RUNTIME_WRONG_ARCHITECTURE,
+};
+
+static enum runtime_validation_result validate_runtime_tree(const wchar_t *root_path, const wchar_t *bin_path,
+						     wchar_t *problem_path, size_t problem_path_size)
+{
+	wchar_t candidate[PATH_BUFFER_SIZE] = {0};
+	DWORD binary_type;
+
+	for (size_t i = 0; i < sizeof(gstreamer_module_names) / sizeof(gstreamer_module_names[0]); i++) {
+		if (!join_path(candidate, PATH_BUFFER_SIZE, bin_path, gstreamer_module_names[i])) {
+			copy_path(problem_path, problem_path_size, L"(path is too long)");
+			return RUNTIME_FILE_MISSING;
+		}
+		if (!path_is_file(candidate)) {
+			copy_path(problem_path, problem_path_size, candidate);
+			return RUNTIME_FILE_MISSING;
+		}
+	}
+
+	if (!join_path(candidate, PATH_BUFFER_SIZE, root_path, L"lib\\gstreamer-1.0")) {
+		copy_path(problem_path, problem_path_size, L"(path is too long)");
+		return RUNTIME_FILE_MISSING;
+	}
+	if (!path_is_directory(candidate)) {
+		copy_path(problem_path, problem_path_size, candidate);
+		return RUNTIME_FILE_MISSING;
+	}
+
+	if (!join_path(candidate, PATH_BUFFER_SIZE, root_path,
+		       L"libexec\\gstreamer-1.0\\gst-plugin-scanner.exe")) {
+		copy_path(problem_path, problem_path_size, L"(path is too long)");
+		return RUNTIME_FILE_MISSING;
+	}
+	if (!path_is_file(candidate)) {
+		copy_path(problem_path, problem_path_size, candidate);
+		return RUNTIME_FILE_MISSING;
+	}
+
+	if (!GetBinaryTypeW(candidate, &binary_type) || binary_type != SCS_64BIT_BINARY) {
+		copy_path(problem_path, problem_path_size, candidate);
+		return RUNTIME_WRONG_ARCHITECTURE;
+	}
+
+	if (problem_path_size)
+		problem_path[0] = L'\0';
+	return RUNTIME_VALID;
 }
 
 static bool get_environment_value(const wchar_t *name, wchar_t *value, size_t value_size)
@@ -202,34 +395,178 @@ static bool get_registry_install_root(HKEY root, wchar_t *value, size_t value_si
 	return status == ERROR_SUCCESS && value[0] != L'\0';
 }
 
-static bool find_gstreamer_bin(wchar_t *bin_path, size_t bin_path_size)
+static bool read_saved_runtime(wchar_t *candidate_path, size_t candidate_path_size, bool *has_saved_runtime)
+{
+	config_t *config = NULL;
+	char *config_path = obs_module_config_path(RUNTIME_CONFIG_FILE);
+	const char *stored_path;
+	wchar_t *stored_path_wide = NULL;
+	wchar_t obs_root[PATH_BUFFER_SIZE];
+	wchar_t combined_path[PATH_BUFFER_SIZE];
+	bool relative;
+	bool result = false;
+
+	*has_saved_runtime = false;
+	if (!config_path)
+		return false;
+
+	if (config_open(&config, config_path, CONFIG_OPEN_EXISTING) != CONFIG_SUCCESS)
+		goto cleanup;
+
+	if (!config_has_user_value(config, RUNTIME_CONFIG_SECTION, RUNTIME_CONFIG_PATH))
+		goto cleanup;
+
+	*has_saved_runtime = true;
+	stored_path = config_get_string(config, RUNTIME_CONFIG_SECTION, RUNTIME_CONFIG_PATH);
+	if (!stored_path || !*stored_path || !os_utf8_to_wcs_ptr(stored_path, 0, &stored_path_wide))
+		goto cleanup;
+
+	relative = config_get_bool(config, RUNTIME_CONFIG_SECTION, RUNTIME_CONFIG_RELATIVE);
+	if (!relative) {
+		result = canonicalize_absolute_path(stored_path_wide, candidate_path, candidate_path_size);
+		goto cleanup;
+	}
+
+	if (is_absolute_path(stored_path_wide) || !get_obs_root(obs_root, PATH_BUFFER_SIZE) ||
+	    !join_path(combined_path, PATH_BUFFER_SIZE, obs_root, stored_path_wide) ||
+	    !canonicalize_absolute_path(combined_path, candidate_path, candidate_path_size) ||
+	    !path_is_within(obs_root, candidate_path))
+		goto cleanup;
+
+	result = true;
+
+cleanup:
+	if (stored_path_wide)
+		bfree(stored_path_wide);
+	if (config)
+		config_close(config);
+	bfree(config_path);
+	return result;
+}
+
+static bool save_runtime(const wchar_t *root_path, bool *saved_relative)
+{
+	config_t *config = NULL;
+	char *config_directory = NULL;
+	char *config_path = NULL;
+	char *stored_path_utf8 = NULL;
+	wchar_t obs_root[PATH_BUFFER_SIZE];
+	const wchar_t *stored_path = root_path;
+	bool relative = false;
+	bool result = false;
+
+	if (get_obs_root(obs_root, PATH_BUFFER_SIZE) && path_is_within(obs_root, root_path)) {
+		relative = true;
+		stored_path = root_path + wcslen(obs_root);
+		while (*stored_path == L'\\' || *stored_path == L'/')
+			stored_path++;
+		if (!*stored_path)
+			stored_path = L".";
+	}
+
+	if (!os_wcs_to_utf8_ptr(stored_path, 0, &stored_path_utf8))
+		goto cleanup;
+
+	config_directory = obs_module_config_path(NULL);
+	if (!config_directory)
+		goto cleanup;
+	os_mkdirs(config_directory);
+
+	config_path = obs_module_config_path(RUNTIME_CONFIG_FILE);
+	if (!config_path || config_open(&config, config_path, CONFIG_OPEN_ALWAYS) != CONFIG_SUCCESS)
+		goto cleanup;
+
+	config_set_string(config, RUNTIME_CONFIG_SECTION, RUNTIME_CONFIG_PATH, stored_path_utf8);
+	config_set_bool(config, RUNTIME_CONFIG_SECTION, RUNTIME_CONFIG_RELATIVE, relative);
+	result = config_save_safe(config, "tmp", NULL) == CONFIG_SUCCESS;
+
+cleanup:
+	if (config)
+		config_close(config);
+	if (stored_path_utf8)
+		bfree(stored_path_utf8);
+	if (config_path)
+		bfree(config_path);
+	if (config_directory)
+		bfree(config_directory);
+	if (saved_relative)
+		*saved_relative = result && relative;
+	return result;
+}
+
+static bool accept_runtime_candidate(const wchar_t *candidate_path, wchar_t *root_path, size_t root_path_size,
+				     wchar_t *bin_path, size_t bin_path_size, wchar_t *missing_path,
+				     size_t missing_path_size)
+{
+	if (!try_runtime_root(candidate_path, root_path, root_path_size, bin_path, bin_path_size))
+		return false;
+
+	return validate_runtime_tree(root_path, bin_path, missing_path, missing_path_size) == RUNTIME_VALID;
+}
+
+static bool find_gstreamer_runtime(wchar_t *root_path, size_t root_path_size, wchar_t *bin_path,
+				   size_t bin_path_size)
 {
 	wchar_t configured_path[PATH_BUFFER_SIZE];
+	wchar_t missing_path[PATH_BUFFER_SIZE] = {0};
+	wchar_t obs_root[PATH_BUFFER_SIZE];
+	wchar_t portable_path[PATH_BUFFER_SIZE];
 	wchar_t standard_path[PATH_BUFFER_SIZE];
 	wchar_t system_drive[16];
+	bool has_saved_runtime;
 
 	if (get_environment_value(OBS_GSTREAMER_BIN_ENV, configured_path, PATH_BUFFER_SIZE) &&
-	    normalize_runtime_bin(configured_path, bin_path, bin_path_size))
+	    accept_runtime_candidate(configured_path, root_path, root_path_size, bin_path, bin_path_size,
+				     missing_path, PATH_BUFFER_SIZE))
+		return true;
+
+	if (read_saved_runtime(configured_path, PATH_BUFFER_SIZE, &has_saved_runtime)) {
+		if (accept_runtime_candidate(configured_path, root_path, root_path_size, bin_path, bin_path_size,
+					     missing_path, PATH_BUFFER_SIZE))
+			return true;
+
+		loader_blog(LOG_ERROR,
+			    "[obs-gstreamer] The saved GStreamer runtime is incomplete or unavailable: %ls",
+			    missing_path[0] ? missing_path : configured_path);
+		return false;
+	}
+
+	if (has_saved_runtime) {
+		loader_blog(LOG_ERROR,
+			    "[obs-gstreamer] The saved GStreamer runtime path is invalid. Use Tools > GStreamer "
+			    "Runtime Settings to select it again.");
+		return false;
+	}
+
+	if (get_obs_root(obs_root, PATH_BUFFER_SIZE) &&
+	    join_path(portable_path, PATH_BUFFER_SIZE, obs_root, L"gstreamer") &&
+	    accept_runtime_candidate(portable_path, root_path, root_path_size, bin_path, bin_path_size,
+				     missing_path, PATH_BUFFER_SIZE))
 		return true;
 
 	if (get_environment_value(GSTREAMER_ROOT_ENV, configured_path, PATH_BUFFER_SIZE) &&
-	    try_runtime_root(configured_path, bin_path, bin_path_size))
+	    accept_runtime_candidate(configured_path, root_path, root_path_size, bin_path, bin_path_size,
+				     missing_path, PATH_BUFFER_SIZE))
 		return true;
 
 	if (get_registry_install_root(HKEY_CURRENT_USER, configured_path, PATH_BUFFER_SIZE) &&
-	    try_runtime_root(configured_path, bin_path, bin_path_size))
+	    accept_runtime_candidate(configured_path, root_path, root_path_size, bin_path, bin_path_size,
+				     missing_path, PATH_BUFFER_SIZE))
 		return true;
 
 	if (get_registry_install_root(HKEY_LOCAL_MACHINE, configured_path, PATH_BUFFER_SIZE) &&
-	    try_runtime_root(configured_path, bin_path, bin_path_size))
+	    accept_runtime_candidate(configured_path, root_path, root_path_size, bin_path, bin_path_size,
+				     missing_path, PATH_BUFFER_SIZE))
 		return true;
 
 	if (get_environment_value(L"SystemDrive", system_drive, sizeof(system_drive) / sizeof(system_drive[0])) &&
-	    join_path(standard_path, PATH_BUFFER_SIZE, system_drive, L"gstreamer\\1.0\\mingw_x86_64\\bin") &&
-	    normalize_runtime_bin(standard_path, bin_path, bin_path_size))
+	    join_path(standard_path, PATH_BUFFER_SIZE, system_drive, L"gstreamer") &&
+	    accept_runtime_candidate(standard_path, root_path, root_path_size, bin_path, bin_path_size,
+				     missing_path, PATH_BUFFER_SIZE))
 		return true;
 
-	return normalize_runtime_bin(L"C:\\gstreamer\\1.0\\mingw_x86_64\\bin", bin_path, bin_path_size);
+	return accept_runtime_candidate(L"C:\\gstreamer", root_path, root_path_size, bin_path, bin_path_size,
+					missing_path, PATH_BUFFER_SIZE);
 }
 
 static bool get_core_path(wchar_t *core_path, size_t core_path_size)
@@ -332,8 +669,224 @@ static void log_windows_error(const char *operation, DWORD error)
 		    message[0] ? message : "unknown error", error);
 }
 
+enum folder_pick_result {
+	FOLDER_PICK_CANCELLED,
+	FOLDER_PICK_SELECTED,
+	FOLDER_PICK_ERROR,
+};
+
+static HWND get_obs_window(void)
+{
+	return get_main_window_handle ? (HWND)get_main_window_handle() : NULL;
+}
+
+static enum folder_pick_result pick_runtime_folder(HWND owner, const wchar_t *initial_path, wchar_t *selected_path,
+						    size_t selected_path_size)
+{
+	IFileOpenDialog *dialog = NULL;
+	IShellItem *selected_item = NULL;
+	IShellItem *initial_item = NULL;
+	PWSTR selected_value = NULL;
+	FILEOPENDIALOGOPTIONS options;
+	HRESULT initialize_result;
+	HRESULT result;
+	bool uninitialize_com = false;
+	enum folder_pick_result pick_result = FOLDER_PICK_ERROR;
+
+	initialize_result = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+	if (SUCCEEDED(initialize_result))
+		uninitialize_com = true;
+	else if (initialize_result != RPC_E_CHANGED_MODE)
+		goto cleanup;
+
+	result = CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, &IID_IFileOpenDialog,
+				  (void **)&dialog);
+	if (FAILED(result))
+		goto cleanup;
+
+	result = IFileOpenDialog_GetOptions(dialog, &options);
+	if (FAILED(result))
+		goto cleanup;
+
+	result = IFileOpenDialog_SetOptions(dialog, options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM |
+						       FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR |
+						       FOS_DONTADDTORECENT);
+	if (FAILED(result))
+		goto cleanup;
+
+	IFileOpenDialog_SetTitle(dialog, L"Select the GStreamer installation folder");
+	IFileOpenDialog_SetOkButtonLabel(dialog, L"Use this folder");
+
+	if (initial_path && path_is_directory(initial_path) &&
+	    SUCCEEDED(SHCreateItemFromParsingName(initial_path, NULL, &IID_IShellItem, (void **)&initial_item)))
+		IFileOpenDialog_SetFolder(dialog, initial_item);
+
+	result = IFileOpenDialog_Show(dialog, owner);
+	if (result == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+		pick_result = FOLDER_PICK_CANCELLED;
+		goto cleanup;
+	}
+	if (FAILED(result))
+		goto cleanup;
+
+	result = IFileOpenDialog_GetResult(dialog, &selected_item);
+	if (FAILED(result))
+		goto cleanup;
+
+	result = IShellItem_GetDisplayName(selected_item, SIGDN_FILESYSPATH, &selected_value);
+	if (FAILED(result) || !selected_value || !copy_path(selected_path, selected_path_size, selected_value))
+		goto cleanup;
+
+	pick_result = FOLDER_PICK_SELECTED;
+
+cleanup:
+	if (selected_value)
+		CoTaskMemFree(selected_value);
+	if (initial_item)
+		IShellItem_Release(initial_item);
+	if (selected_item)
+		IShellItem_Release(selected_item);
+	if (dialog)
+		IFileOpenDialog_Release(dialog);
+	if (uninitialize_com)
+		CoUninitialize();
+	return pick_result;
+}
+
+static void get_picker_initial_path(wchar_t *initial_path, size_t initial_path_size)
+{
+	wchar_t obs_root[PATH_BUFFER_SIZE];
+	wchar_t saved_path[PATH_BUFFER_SIZE];
+	bool has_saved_runtime;
+
+	if (active_runtime_root[0] && copy_path(initial_path, initial_path_size, active_runtime_root))
+		return;
+
+	if (read_saved_runtime(saved_path, PATH_BUFFER_SIZE, &has_saved_runtime) && path_is_directory(saved_path) &&
+	    copy_path(initial_path, initial_path_size, saved_path))
+		return;
+
+	if (!get_obs_root(obs_root, PATH_BUFFER_SIZE)) {
+		initial_path[0] = L'\0';
+		return;
+	}
+
+	if (join_path(saved_path, PATH_BUFFER_SIZE, obs_root, L"gstreamer") && path_is_directory(saved_path) &&
+	    copy_path(initial_path, initial_path_size, saved_path))
+		return;
+
+	copy_path(initial_path, initial_path_size, obs_root);
+}
+
+static void runtime_settings_callback(void *private_data)
+{
+	wchar_t initial_path[PATH_BUFFER_SIZE];
+	wchar_t selected_path[PATH_BUFFER_SIZE];
+	wchar_t root_path[PATH_BUFFER_SIZE];
+	wchar_t bin_path[PATH_BUFFER_SIZE];
+	wchar_t missing_path[PATH_BUFFER_SIZE] = {0};
+	wchar_t message[PATH_BUFFER_SIZE];
+	HWND owner = get_obs_window();
+	bool saved_relative;
+	bool already_active;
+	enum runtime_validation_result validation_result;
+	int length;
+
+	UNUSED_PARAMETER(private_data);
+	get_picker_initial_path(initial_path, PATH_BUFFER_SIZE);
+
+	enum folder_pick_result pick_result =
+		pick_runtime_folder(owner, initial_path, selected_path, PATH_BUFFER_SIZE);
+	if (pick_result == FOLDER_PICK_CANCELLED)
+		return;
+	if (pick_result == FOLDER_PICK_ERROR) {
+		MessageBoxW(owner, L"Windows could not open the folder selector. No setting was changed.",
+			    L"GStreamer Runtime", MB_OK | MB_ICONERROR);
+		return;
+	}
+
+	if (!try_runtime_root(selected_path, root_path, PATH_BUFFER_SIZE, bin_path, PATH_BUFFER_SIZE)) {
+		MessageBoxW(owner,
+			    L"That folder does not contain a 64-bit MinGW GStreamer runtime.\n\n"
+			    L"Select the GStreamer folder, its 1.0\\mingw_x86_64 folder, or its bin folder.",
+			    L"GStreamer Runtime Not Found", MB_OK | MB_ICONWARNING);
+		return;
+	}
+
+	validation_result = validate_runtime_tree(root_path, bin_path, missing_path, PATH_BUFFER_SIZE);
+	if (validation_result != RUNTIME_VALID) {
+		if (validation_result == RUNTIME_WRONG_ARCHITECTURE) {
+			length = swprintf(message, PATH_BUFFER_SIZE,
+					  L"The selected folder is not a 64-bit GStreamer runtime.\n\nFile:\n%ls\n\n"
+					  L"Install the MinGW 64-bit runtime, then select it again.",
+					  missing_path);
+			MessageBoxW(owner, length >= 0 ? message : L"The selected runtime is not 64-bit.",
+				    L"Wrong GStreamer Architecture", MB_OK | MB_ICONWARNING);
+			return;
+		}
+
+		length = swprintf(message, PATH_BUFFER_SIZE,
+				  L"The selected GStreamer installation is incomplete.\n\nMissing:\n%ls\n\n"
+				  L"Install or copy the complete MinGW 64-bit runtime, then select it again.",
+				  missing_path);
+		MessageBoxW(owner, length >= 0 ? message : L"The selected GStreamer installation is incomplete.",
+			    L"Incomplete GStreamer Runtime", MB_OK | MB_ICONWARNING);
+		return;
+	}
+
+	if (!save_runtime(root_path, &saved_relative)) {
+		MessageBoxW(owner, L"OBS could not save the GStreamer runtime setting. No setting was changed.",
+			    L"GStreamer Runtime", MB_OK | MB_ICONERROR);
+		return;
+	}
+
+	already_active = core_ready && _wcsicmp(active_runtime_root, root_path) == 0;
+	length = swprintf(message, PATH_BUFFER_SIZE,
+			  already_active
+				  ? L"This GStreamer runtime is already active.\n\n%ls\n\n"
+				    L"The setting was saved %ls."
+				  : L"GStreamer runtime saved.\n\n%ls\n\n"
+				    L"Restart OBS to activate it. The setting was saved %ls.",
+			  root_path, saved_relative ? L"relative to the OBS folder for portable use" : L"as an absolute path");
+	MessageBoxW(owner, length >= 0 ? message : L"The GStreamer runtime setting was saved.",
+		    L"GStreamer Runtime", MB_OK | MB_ICONINFORMATION);
+
+	loader_blog(LOG_INFO, "[obs-gstreamer] saved GStreamer runtime: %ls (%s)", root_path,
+		    saved_relative ? "portable-relative" : "absolute");
+}
+
+static bool register_runtime_tools_menu(void)
+{
+	HMODULE frontend_module;
+	obs_frontend_add_tools_menu_item_t add_tools_menu_item;
+
+	if (tools_menu_registered)
+		return true;
+
+	frontend_module = GetModuleHandleW(L"obs-frontend-api.dll");
+	if (!frontend_module) {
+		loader_blog(LOG_ERROR, "[obs-gstreamer] obs-frontend-api.dll is not loaded; settings menu unavailable");
+		return false;
+	}
+
+	add_tools_menu_item = (obs_frontend_add_tools_menu_item_t)(void *)
+		GetProcAddress(frontend_module, "obs_frontend_add_tools_menu_item");
+	get_main_window_handle = (obs_frontend_get_main_window_handle_t)(void *)
+		GetProcAddress(frontend_module, "obs_frontend_get_main_window_handle");
+	if (!add_tools_menu_item || !get_main_window_handle) {
+		loader_blog(LOG_ERROR, "[obs-gstreamer] required OBS frontend settings APIs are unavailable");
+		get_main_window_handle = NULL;
+		return false;
+	}
+
+	add_tools_menu_item("GStreamer Runtime Settings...", runtime_settings_callback, NULL);
+	tools_menu_registered = true;
+	return true;
+}
+
 bool obs_module_load(void)
 {
+	wchar_t gstreamer_root[PATH_BUFFER_SIZE];
 	wchar_t gstreamer_bin[PATH_BUFFER_SIZE];
 	wchar_t core_path[PATH_BUFFER_SIZE];
 	core_set_pointer_t core_set_pointer;
@@ -341,23 +894,25 @@ bool obs_module_load(void)
 	core_ver_t core_ver;
 	core_abi_t core_abi;
 
-	if (core_module)
+	register_runtime_tools_menu();
+
+	if (core_ready)
 		return true;
 
-	if (!find_gstreamer_bin(gstreamer_bin, PATH_BUFFER_SIZE)) {
-		loader_blog(LOG_ERROR,
-			    "[obs-gstreamer] GStreamer runtime not found. Install the 64-bit MinGW runtime or set "
-			    "OBS_GSTREAMER_BIN to its bin directory.");
-		return false;
+	if (!find_gstreamer_runtime(gstreamer_root, PATH_BUFFER_SIZE, gstreamer_bin, PATH_BUFFER_SIZE)) {
+		loader_blog(LOG_WARNING,
+			    "[obs-gstreamer] GStreamer features are inactive. Use Tools > GStreamer Runtime "
+			    "Settings, then restart OBS.");
+		return true;
 	}
 
 	if (!validate_loaded_modules(gstreamer_bin))
-		return false;
+		goto unavailable;
 
 	gstreamer_directory_cookie = AddDllDirectory(gstreamer_bin);
 	if (!gstreamer_directory_cookie) {
 		log_windows_error("AddDllDirectory", GetLastError());
-		return false;
+		goto unavailable;
 	}
 
 	if (!preload_gstreamer_modules(gstreamer_bin))
@@ -408,6 +963,8 @@ bool obs_module_load(void)
 		goto fail;
 	}
 
+	copy_path(active_runtime_root, PATH_BUFFER_SIZE, gstreamer_root);
+	core_ready = true;
 	loader_blog(LOG_INFO, "[obs-gstreamer] using explicitly registered GStreamer runtime: %ls", gstreamer_bin);
 	return true;
 
@@ -422,7 +979,12 @@ fail:
 		RemoveDllDirectory(gstreamer_directory_cookie);
 		gstreamer_directory_cookie = NULL;
 	}
-	return false;
+
+unavailable:
+	loader_blog(LOG_WARNING,
+		    "[obs-gstreamer] Bootstrap loaded in configuration-only mode. Use Tools > GStreamer Runtime "
+		    "Settings, then restart OBS.");
+	return true;
 }
 
 void obs_module_unload(void)
@@ -436,4 +998,5 @@ void obs_module_unload(void)
 	 * threads, and its own dynamically loaded modules after core_unload().
 	 */
 	core_unload = NULL;
+	core_ready = false;
 }

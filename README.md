@@ -20,25 +20,55 @@ This may be handy to quickly get some simple filters in but also complex pipelin
 Prebuilt
 ---
 
-Experimental prebuilt 64-bit Windows plugin is available. You still require the
-official [GStreamer run-time] (MinGW version) to be installed. The Windows
-package contains both `obs-gstreamer.dll` and `obs-gstreamer-core.bin`; both
-files from the same package must be copied to OBS's `obs-plugins/64bit`
-directory.
+### Windows
 
-The GStreamer installer normally sets
-`GSTREAMER_1_0_ROOT_MINGW_X86_64`, which the plugin uses to register the
-run-time DLL directory explicitly. This is compatible with the restricted DLL
-search policy used by OBS 32.2 and newer, and does not require adding GStreamer
-to `PATH`.
+The experimental 64-bit Windows package contains two matching files:
 
-For a nonstandard or portable GStreamer installation, set
-`OBS_GSTREAMER_BIN` to the full path of its `bin` directory before starting
-OBS. For example:
+- `obs-gstreamer.dll`
+- `obs-gstreamer-core.bin`
 
+Copy both files from the same package into OBS's `obs-plugins/64bit`
+directory. Install or copy the complete official **MinGW 64-bit GStreamer
+runtime**. Adding GStreamer to `PATH` is not required.
+
+To select the runtime:
+
+1. Start OBS.
+2. Open **Tools > GStreamer Runtime Settings...**
+3. Select the GStreamer installation folder.
+4. Restart OBS to activate it.
+
+The selector accepts the runtime root containing `bin`, `lib`, and `libexec`;
+the runtime's `bin` folder; or an outer GStreamer folder containing
+`1.0\mingw_x86_64`. Before saving, it verifies the required DLLs, plugin
+directory, and plugin scanner. If no valid runtime is available, the bootstrap
+stays loaded in configuration-only mode so the Tools menu remains available.
+
+For a portable setup, keep the complete runtime tree below the OBS folder in
+either of these layouts:
+
+```text
+AEN_OBS_portable\gstreamer\bin
+AEN_OBS_portable\gstreamer\lib
+AEN_OBS_portable\gstreamer\libexec
 ```
-set OBS_GSTREAMER_BIN=D:\apps\gstreamer\bin
+
+```text
+AEN_OBS_portable\gstreamer\1.0\mingw_x86_64\bin
+AEN_OBS_portable\gstreamer\1.0\mingw_x86_64\lib
+AEN_OBS_portable\gstreamer\1.0\mingw_x86_64\libexec
 ```
+
+When the selected runtime is inside the OBS folder, its path is stored relative
+to the OBS root, so the complete portable folder can be moved or copied without
+editing the setting. A saved selection is authoritative: if it becomes missing
+or incomplete, use the Tools menu to select it again.
+
+For scripted launches, `OBS_GSTREAMER_BIN` can override the saved selection and
+may point to the runtime root or its `bin` directory. Without an override or
+saved selection, the plugin also checks `<OBS folder>\gstreamer`, the official
+installer environment variable and registry entries, and the conventional
+`C:\gstreamer` location.
 
 Experimental prebuilt macOS plugin available. You still require the GStreamer
 run-time installed via [Macports] (not Homebrew).
