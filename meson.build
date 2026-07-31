@@ -59,10 +59,13 @@ endif
 if host_machine.system() == 'windows'
   windows_system_deps = [
     meson.get_compiler('c').find_library('advapi32'),
+    meson.get_compiler('c').find_library('comctl32'),
+    meson.get_compiler('c').find_library('gdi32'),
     meson.get_compiler('c').find_library('ole32'),
     meson.get_compiler('c').find_library('shell32'),
     meson.get_compiler('c').find_library('user32'),
     meson.get_compiler('c').find_library('uuid'),
+    meson.get_compiler('c').find_library('version'),
   ]
 
   shared_library('obs-gstreamer-core',

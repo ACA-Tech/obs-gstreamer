@@ -27,13 +27,22 @@
 
 #define COBJMACROS
 #define WIN32_LEAN_AND_MEAN
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0602
 #endif
 #include <windows.h>
+#include <commctrl.h>
 #include <objbase.h>
+#include <shellapi.h>
 #include <shobjidl.h>
 #include <sys/stat.h>
+#include <winver.h>
 #include <winreg.h>
 
 #include <obs/obs-module.h>
@@ -59,6 +68,18 @@
 #define RUNTIME_CONFIG_PATH "Path"
 #define RUNTIME_CONFIG_RELATIVE "RelativeToOBSRoot"
 #define PATH_BUFFER_SIZE 1024
+#define SETTINGS_LABEL_BUFFER_SIZE (PATH_BUFFER_SIZE + 256)
+#define VERSION_BUFFER_SIZE 96
+#define RUNTIME_INVENTORY_COUNT 9
+#define GSTREAMER_DOWNLOAD_URL L"https://gstreamer.freedesktop.org/download/#windows"
+
+#define IDC_RUNTIME_BROWSE 2001
+#define IDC_RUNTIME_PATH 2002
+#define IDC_RUNTIME_VERSION 2003
+#define IDC_RUNTIME_ACTIVE 2004
+#define IDC_RUNTIME_SUMMARY 2005
+#define IDC_RUNTIME_INVENTORY 2006
+#define IDC_RUNTIME_DOWNLOAD 2007
 
 typedef void (*core_set_pointer_t)(obs_module_t *module);
 typedef bool (*core_load_t)(void);
@@ -85,6 +106,28 @@ static const wchar_t *gstreamer_module_names[] = {
 	L"libgstaudio-1.0-0.dll",  L"libgstnet-1.0-0.dll",  L"libgstreamer-1.0-0.dll",
 	L"libgstvideo-1.0-0.dll",
 };
+
+struct runtime_inventory_descriptor {
+	const wchar_t *relative_path;
+	bool directory;
+	bool package_version_fallback;
+	bool scanner;
+};
+
+static const struct runtime_inventory_descriptor runtime_inventory[] = {
+	{L"bin\\libgstreamer-1.0-0.dll", false, true, false},
+	{L"bin\\libglib-2.0-0.dll", false, false, false},
+	{L"bin\\libgobject-2.0-0.dll", false, false, false},
+	{L"bin\\libgstapp-1.0-0.dll", false, true, false},
+	{L"bin\\libgstaudio-1.0-0.dll", false, true, false},
+	{L"bin\\libgstnet-1.0-0.dll", false, true, false},
+	{L"bin\\libgstvideo-1.0-0.dll", false, true, false},
+	{L"lib\\gstreamer-1.0", true, false, false},
+	{L"libexec\\gstreamer-1.0\\gst-plugin-scanner.exe", false, true, true},
+};
+
+_Static_assert(sizeof(runtime_inventory) / sizeof(runtime_inventory[0]) == RUNTIME_INVENTORY_COUNT,
+	       "runtime inventory count must match the descriptor table");
 
 static void loader_blog(int log_level, const char *format, ...)
 {
@@ -533,8 +576,8 @@ static bool find_gstreamer_runtime(wchar_t *root_path, size_t root_path_size, wc
 
 	if (has_saved_runtime) {
 		loader_blog(LOG_ERROR,
-			    "[obs-gstreamer] The saved GStreamer runtime path is invalid. Use Tools > GStreamer "
-			    "Runtime Settings to select it again.");
+			    "[obs-gstreamer] The saved GStreamer runtime path is invalid. Use Tools > OBS-gstreamer "
+			    "settings to select it again.");
 		return false;
 	}
 
@@ -753,106 +796,1134 @@ cleanup:
 	return pick_result;
 }
 
-static void get_picker_initial_path(wchar_t *initial_path, size_t initial_path_size)
+struct runtime_settings_state {
+	HWND dialog;
+	HWND path_edit;
+	HWND version_label;
+	HWND active_label;
+	HWND summary_label;
+	HWND inventory_list;
+	HWND save_button;
+	HFONT body_font;
+	HFONT heading_font;
+	UINT dpi;
+	int layout_width;
+	int layout_height;
+	bool horizontal_scroll;
+	bool vertical_scroll;
+	wchar_t original_root[PATH_BUFFER_SIZE];
+	wchar_t draft_root[PATH_BUFFER_SIZE];
+	wchar_t draft_bin[PATH_BUFFER_SIZE];
+	wchar_t active_root[PATH_BUFFER_SIZE];
+	wchar_t override_root[PATH_BUFFER_SIZE];
+	bool draft_valid;
+	bool dirty;
+	bool core_was_ready;
+	bool saved_baseline_valid;
+	bool override_active;
+	bool override_blocks_selected;
+	bool accepted;
+	bool controls_created;
+	bool download_is_button;
+	bool initial_dpi_changed;
+	bool saved;
+	bool saved_relative;
+	bool restart_required;
+};
+
+union runtime_dialog_template_buffer {
+	DLGTEMPLATE alignment;
+	BYTE data[512];
+};
+
+static bool paths_equal(const wchar_t *first, const wchar_t *second)
 {
-	wchar_t obs_root[PATH_BUFFER_SIZE];
+	return _wcsicmp(first, second) == 0;
+}
+
+static const wchar_t *path_leaf(const wchar_t *path)
+{
+	const wchar_t *last_backslash = wcsrchr(path, L'\\');
+	const wchar_t *last_slash = wcsrchr(path, L'/');
+	const wchar_t *separator = last_backslash;
+
+	if (!separator || (last_slash && last_slash > separator))
+		separator = last_slash;
+	return separator ? separator + 1 : path;
+}
+
+/*
+ * Unlike the startup resolver, this deliberately does not require files to be
+ * present. The settings inventory must be able to show a partially installed
+ * runtime and identify each missing item independently.
+ */
+static bool resolve_runtime_root_for_display(const wchar_t *selected_path, wchar_t *root_path,
+					     size_t root_path_size, wchar_t *bin_path, size_t bin_path_size)
+{
+	wchar_t full_path[PATH_BUFFER_SIZE];
+	wchar_t nested_root[PATH_BUFFER_SIZE];
+
+	if (!canonicalize_absolute_path(selected_path, full_path, PATH_BUFFER_SIZE))
+		return false;
+
+	if (_wcsicmp(path_leaf(full_path), L"bin") == 0) {
+		if (!copy_path(root_path, root_path_size, full_path) || !remove_last_path_component(root_path))
+			return false;
+	} else if (join_path(nested_root, PATH_BUFFER_SIZE, full_path, L"1.0\\mingw_x86_64") &&
+		   path_is_directory(nested_root)) {
+		if (!copy_path(root_path, root_path_size, nested_root))
+			return false;
+	} else if (!copy_path(root_path, root_path_size, full_path)) {
+		return false;
+	}
+
+	return join_path(bin_path, bin_path_size, root_path, L"bin");
+}
+
+static void format_version_parts(DWORD version_ms, DWORD version_ls, wchar_t *version, size_t version_size)
+{
+	unsigned int parts[] = {HIWORD(version_ms), LOWORD(version_ms), HIWORD(version_ls), LOWORD(version_ls)};
+	size_t count = 4;
+
+	while (count > 3 && parts[count - 1] == 0)
+		count--;
+
+	if (count == 3)
+		swprintf(version, version_size, L"%u.%u.%u", parts[0], parts[1], parts[2]);
+	else
+		swprintf(version, version_size, L"%u.%u.%u.%u", parts[0], parts[1], parts[2], parts[3]);
+}
+
+static bool get_file_version(const wchar_t *file_path, wchar_t *version, size_t version_size)
+{
+	VS_FIXEDFILEINFO *fixed_info = NULL;
+	DWORD ignored_handle;
+	DWORD data_size = GetFileVersionInfoSizeW(file_path, &ignored_handle);
+	UINT fixed_info_size = 0;
+	void *version_data;
+	DWORD version_ms;
+	DWORD version_ls;
+	bool result = false;
+
+	if (!data_size)
+		return false;
+
+	version_data = HeapAlloc(GetProcessHeap(), 0, data_size);
+	if (!version_data)
+		return false;
+
+	if (!GetFileVersionInfoW(file_path, 0, data_size, version_data) ||
+	    !VerQueryValueW(version_data, L"\\", (void **)&fixed_info, &fixed_info_size) ||
+	    fixed_info_size < sizeof(*fixed_info) || fixed_info->dwSignature != VS_FFI_SIGNATURE)
+		goto cleanup;
+
+	version_ms = fixed_info->dwProductVersionMS;
+	version_ls = fixed_info->dwProductVersionLS;
+	if (!version_ms && !version_ls) {
+		version_ms = fixed_info->dwFileVersionMS;
+		version_ls = fixed_info->dwFileVersionLS;
+	}
+	if (!version_ms && !version_ls)
+		goto cleanup;
+
+	format_version_parts(version_ms, version_ls, version, version_size);
+	result = true;
+
+cleanup:
+	HeapFree(GetProcessHeap(), 0, version_data);
+	return result;
+}
+
+static bool get_runtime_package_version(const wchar_t *root_path, wchar_t *version, size_t version_size)
+{
+	wchar_t uninstaller_path[PATH_BUFFER_SIZE];
+	wchar_t uninstaller_name[32];
+
+	/* Inno Setup may increment this suffix if another uninstaller already exists. */
+	for (unsigned int index = 0; index < 10; index++) {
+		swprintf(uninstaller_name, sizeof(uninstaller_name) / sizeof(uninstaller_name[0]), L"unins%03u.exe",
+			 index);
+		if (join_path(uninstaller_path, PATH_BUFFER_SIZE, root_path, uninstaller_name) &&
+		    get_file_version(uninstaller_path, version, version_size))
+			return true;
+	}
+
+	return false;
+}
+
+static void set_control_font(HWND control, HFONT font)
+{
+	if (control && font)
+		SendMessageW(control, WM_SETFONT, (WPARAM)font, TRUE);
+}
+
+static HWND create_settings_control(HWND parent, DWORD extended_style, const wchar_t *class_name,
+				    const wchar_t *text, DWORD style, int x, int y, int width, int height,
+				    int control_id, HFONT font)
+{
+	HWND control = CreateWindowExW(extended_style, class_name, text, WS_CHILD | WS_VISIBLE | style, x, y, width,
+				       height, parent, (HMENU)(INT_PTR)control_id, NULL, NULL);
+	set_control_font(control, font);
+	return control;
+}
+
+static void insert_inventory_column(HWND list, int column, const wchar_t *text, int width)
+{
+	LVCOLUMNW list_column = {0};
+
+	list_column.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+	list_column.pszText = (wchar_t *)text;
+	list_column.cx = width;
+	list_column.iSubItem = column;
+	ListView_InsertColumn(list, column, &list_column);
+}
+
+static void insert_inventory_row(HWND list, int row, const wchar_t *status, const wchar_t *item,
+				 const wchar_t *version, bool usable)
+{
+	LVITEMW list_item = {0};
+
+	list_item.mask = LVIF_TEXT | LVIF_PARAM;
+	list_item.iItem = row;
+	list_item.iSubItem = 0;
+	list_item.pszText = (wchar_t *)status;
+	list_item.lParam = usable ? 1 : 0;
+	ListView_InsertItem(list, &list_item);
+	ListView_SetItemText(list, row, 1, (wchar_t *)item);
+	ListView_SetItemText(list, row, 2, (wchar_t *)version);
+}
+
+static void refresh_runtime_inventory(struct runtime_settings_state *state)
+{
+	wchar_t full_path[PATH_BUFFER_SIZE];
+	wchar_t version[VERSION_BUFFER_SIZE];
+	wchar_t package_version[VERSION_BUFFER_SIZE] = {0};
+	wchar_t label[SETTINGS_LABEL_BUFFER_SIZE];
+	unsigned int usable_count = 0;
+	bool package_version_available = false;
+	bool wrong_architecture = false;
+
+	ListView_DeleteAllItems(state->inventory_list);
+	if (state->draft_root[0])
+		package_version_available =
+			get_runtime_package_version(state->draft_root, package_version, VERSION_BUFFER_SIZE);
+
+	for (size_t index = 0; index < RUNTIME_INVENTORY_COUNT; index++) {
+		const struct runtime_inventory_descriptor *descriptor = &runtime_inventory[index];
+		bool present = false;
+		bool usable = false;
+		DWORD binary_type;
+		const wchar_t *status;
+
+		full_path[0] = L'\0';
+		if (state->draft_root[0] &&
+		    join_path(full_path, PATH_BUFFER_SIZE, state->draft_root, descriptor->relative_path))
+			present = descriptor->directory ? path_is_directory(full_path) : path_is_file(full_path);
+
+		usable = present;
+		if (present && descriptor->scanner &&
+		    (!GetBinaryTypeW(full_path, &binary_type) || binary_type != SCS_64BIT_BINARY)) {
+			usable = false;
+			wrong_architecture = true;
+		}
+
+		if (usable) {
+			status = L"\x2713 Found";
+			usable_count++;
+		} else if (present) {
+			status = L"\x2717 Not 64-bit";
+		} else {
+			status = L"\x2717 Missing";
+		}
+
+		if (!present) {
+			copy_path(version, VERSION_BUFFER_SIZE, L"\x2014");
+		} else if (descriptor->directory) {
+			copy_path(version, VERSION_BUFFER_SIZE, L"Folder");
+		} else if (get_file_version(full_path, version, VERSION_BUFFER_SIZE)) {
+			/* Use the file's own embedded Windows version when available. */
+		} else if (descriptor->package_version_fallback && package_version_available) {
+			swprintf(version, VERSION_BUFFER_SIZE, L"%ls (runtime)", package_version);
+		} else {
+			copy_path(version, VERSION_BUFFER_SIZE, L"Version not embedded");
+		}
+
+		insert_inventory_row(state->inventory_list, (int)index, status, descriptor->relative_path, version,
+				     usable);
+	}
+
+	state->draft_valid = usable_count == RUNTIME_INVENTORY_COUNT;
+	state->dirty = !paths_equal(state->draft_root, state->original_root);
+	SetWindowTextW(state->path_edit, state->draft_root[0] ? state->draft_root : L"No runtime selected");
+
+	if (package_version_available)
+		swprintf(label, SETTINGS_LABEL_BUFFER_SIZE, L"Detected GStreamer release: %ls", package_version);
+	else
+		copy_path(label, SETTINGS_LABEL_BUFFER_SIZE,
+			  L"Detected GStreamer release: Not reported by this installation");
+	SetWindowTextW(state->version_label, label);
+
+	if (state->core_was_ready && state->active_root[0] && state->override_active)
+		swprintf(label, SETTINGS_LABEL_BUFFER_SIZE,
+			 L"Active in this OBS session: %ls (OBS_GSTREAMER_BIN override)", state->active_root);
+	else if (state->core_was_ready && state->active_root[0])
+		swprintf(label, SETTINGS_LABEL_BUFFER_SIZE, L"Active in this OBS session: %ls", state->active_root);
+	else if (state->override_active)
+		swprintf(label, SETTINGS_LABEL_BUFFER_SIZE,
+			 L"Configuration-only mode; OBS_GSTREAMER_BIN currently points to: %ls", state->override_root);
+	else
+		copy_path(label, SETTINGS_LABEL_BUFFER_SIZE,
+			  L"Active in this OBS session: Not active (configuration-only mode)");
+	SetWindowTextW(state->active_label, label);
+
+	if (state->draft_valid)
+		swprintf(label, SETTINGS_LABEL_BUFFER_SIZE, L"Ready: %u of %u required components are usable.",
+			 usable_count, RUNTIME_INVENTORY_COUNT);
+	else if (wrong_architecture)
+		swprintf(label, SETTINGS_LABEL_BUFFER_SIZE,
+			 L"Not ready: %u of %u components are usable; the plug-in scanner is not 64-bit.", usable_count,
+			 RUNTIME_INVENTORY_COUNT);
+	else
+		swprintf(label, SETTINGS_LABEL_BUFFER_SIZE,
+			 L"Not ready: %u of %u required components are usable.", usable_count,
+			 RUNTIME_INVENTORY_COUNT);
+	SetWindowTextW(state->summary_label, label);
+	EnableWindow(state->save_button, state->draft_valid);
+	RedrawWindow(state->inventory_list, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW);
+}
+
+static void initialize_settings_root(struct runtime_settings_state *state)
+{
 	wchar_t saved_path[PATH_BUFFER_SIZE];
-	bool has_saved_runtime;
+	wchar_t override_candidate[PATH_BUFFER_SIZE];
+	wchar_t override_bin[PATH_BUFFER_SIZE];
+	wchar_t override_problem[PATH_BUFFER_SIZE];
+	wchar_t obs_root[PATH_BUFFER_SIZE];
+	wchar_t portable_path[PATH_BUFFER_SIZE];
+	bool has_saved_runtime = false;
+	bool saved_runtime_valid;
 
-	if (active_runtime_root[0] && copy_path(initial_path, initial_path_size, active_runtime_root))
+	if (active_runtime_root[0])
+		copy_path(state->active_root, PATH_BUFFER_SIZE, active_runtime_root);
+	state->core_was_ready = core_ready;
+	if (get_environment_value(OBS_GSTREAMER_BIN_ENV, override_candidate, PATH_BUFFER_SIZE) &&
+	    accept_runtime_candidate(override_candidate, state->override_root, PATH_BUFFER_SIZE, override_bin,
+				     PATH_BUFFER_SIZE, override_problem, PATH_BUFFER_SIZE))
+		state->override_active = true;
+
+	saved_runtime_valid = read_saved_runtime(saved_path, PATH_BUFFER_SIZE, &has_saved_runtime);
+	if (saved_runtime_valid &&
+	    resolve_runtime_root_for_display(saved_path, state->draft_root, PATH_BUFFER_SIZE, state->draft_bin,
+					     PATH_BUFFER_SIZE)) {
+		state->saved_baseline_valid = true;
+		/* The saved choice is the settings baseline, even if its files are now missing. */
+	} else if (state->active_root[0] &&
+		   resolve_runtime_root_for_display(state->active_root, state->draft_root, PATH_BUFFER_SIZE,
+					    state->draft_bin, PATH_BUFFER_SIZE)) {
+		/* Fall back to the runtime auto-discovered for this OBS session. */
+	} else if (get_obs_root(obs_root, PATH_BUFFER_SIZE) &&
+		   join_path(portable_path, PATH_BUFFER_SIZE, obs_root, L"gstreamer") &&
+		   resolve_runtime_root_for_display(portable_path, state->draft_root, PATH_BUFFER_SIZE,
+					    state->draft_bin, PATH_BUFFER_SIZE)) {
+		/* Show the recommended portable location when nothing is configured. */
+	} else {
+		state->draft_root[0] = L'\0';
+		state->draft_bin[0] = L'\0';
+	}
+
+	copy_path(state->original_root, PATH_BUFFER_SIZE, state->draft_root);
+}
+
+typedef UINT(WINAPI *get_dpi_for_window_t)(HWND window);
+
+static UINT query_window_dpi(HWND window)
+{
+	HMODULE user_module = GetModuleHandleW(L"user32.dll");
+	get_dpi_for_window_t get_dpi = user_module
+					      ? (get_dpi_for_window_t)(void *)GetProcAddress(user_module, "GetDpiForWindow")
+					      : NULL;
+	HDC device_context;
+	UINT dpi = 96;
+
+	if (get_dpi && window) {
+		dpi = get_dpi(window);
+		if (dpi)
+			return dpi;
+	}
+
+	device_context = GetDC(window);
+	if (device_context) {
+		int device_dpi = GetDeviceCaps(device_context, LOGPIXELSX);
+		if (device_dpi > 0)
+			dpi = (UINT)device_dpi;
+		ReleaseDC(window, device_context);
+	}
+	return dpi;
+}
+
+static int scale_setting(const struct runtime_settings_state *state, int value)
+{
+	return MulDiv(value, (int)(state->dpi ? state->dpi : 96), 96);
+}
+
+static void size_settings_dialog_for_anchor(struct runtime_settings_state *state, const RECT *anchor_rect)
+{
+	MONITORINFO monitor_info = {.cbSize = sizeof(monitor_info)};
+	RECT work_rect;
+	HMONITOR monitor;
+	int width;
+	int height;
+	int x;
+	int y;
+
+	monitor = MonitorFromRect(anchor_rect, MONITOR_DEFAULTTONEAREST);
+	if (monitor && GetMonitorInfoW(monitor, &monitor_info)) {
+		work_rect = monitor_info.rcWork;
+	} else {
+		work_rect = *anchor_rect;
+	}
+
+	width = scale_setting(state, 920);
+	height = scale_setting(state, 720);
+	state->horizontal_scroll = width > work_rect.right - work_rect.left;
+	state->vertical_scroll = height > work_rect.bottom - work_rect.top;
+	if (width > work_rect.right - work_rect.left)
+		width = work_rect.right - work_rect.left;
+	if (height > work_rect.bottom - work_rect.top)
+		height = work_rect.bottom - work_rect.top;
+
+	x = anchor_rect->left + ((anchor_rect->right - anchor_rect->left) - width) / 2;
+	y = anchor_rect->top + ((anchor_rect->bottom - anchor_rect->top) - height) / 2;
+	if (x < work_rect.left)
+		x = work_rect.left;
+	if (y < work_rect.top)
+		y = work_rect.top;
+	if (x + width > work_rect.right)
+		x = work_rect.right - width;
+	if (y + height > work_rect.bottom)
+		y = work_rect.bottom - height;
+
+	SetWindowPos(state->dialog, NULL, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+	ShowScrollBar(state->dialog, SB_HORZ, state->horizontal_scroll);
+	ShowScrollBar(state->dialog, SB_VERT, state->vertical_scroll);
+}
+
+static void center_settings_dialog(struct runtime_settings_state *state, HWND owner)
+{
+	RECT owner_rect;
+
+	state->dpi = query_window_dpi(owner ? owner : state->dialog);
+	if (!owner || !GetWindowRect(owner, &owner_rect)) {
+		owner_rect.left = owner_rect.top = 0;
+		owner_rect.right = GetSystemMetrics(SM_CXSCREEN);
+		owner_rect.bottom = GetSystemMetrics(SM_CYSCREEN);
+	}
+	for (unsigned int attempt = 0; attempt < 3; attempt++) {
+		state->initial_dpi_changed = false;
+		size_settings_dialog_for_anchor(state, &owner_rect);
+		if (!state->initial_dpi_changed)
+			break;
+	}
+}
+
+static void configure_settings_scrollbars(struct runtime_settings_state *state)
+{
+	RECT client_rect;
+	SCROLLINFO scroll_info = {
+		.cbSize = sizeof(scroll_info),
+		.fMask = SIF_RANGE | SIF_PAGE | SIF_POS,
+		.nMin = 0,
+		.nPos = 0,
+	};
+
+	GetClientRect(state->dialog, &client_rect);
+	if (state->horizontal_scroll) {
+		scroll_info.nMax = state->layout_width - 1;
+		scroll_info.nPage = (UINT)client_rect.right;
+		SetScrollInfo(state->dialog, SB_HORZ, &scroll_info, TRUE);
+	}
+	if (state->vertical_scroll) {
+		scroll_info.nMax = state->layout_height - 1;
+		scroll_info.nPage = (UINT)client_rect.bottom;
+		SetScrollInfo(state->dialog, SB_VERT, &scroll_info, TRUE);
+	}
+}
+
+static void set_settings_scroll_position(struct runtime_settings_state *state, int scroll_bar, int position)
+{
+	SCROLLINFO scroll_info = {
+		.cbSize = sizeof(scroll_info),
+		.fMask = SIF_ALL,
+	};
+	int old_position;
+	int maximum_position;
+	int movement;
+
+	if (!GetScrollInfo(state->dialog, scroll_bar, &scroll_info))
 		return;
 
-	if (read_saved_runtime(saved_path, PATH_BUFFER_SIZE, &has_saved_runtime) && path_is_directory(saved_path) &&
-	    copy_path(initial_path, initial_path_size, saved_path))
+	old_position = scroll_info.nPos;
+	maximum_position = scroll_info.nMax - (int)scroll_info.nPage + 1;
+	if (maximum_position < scroll_info.nMin)
+		maximum_position = scroll_info.nMin;
+	if (position < scroll_info.nMin)
+		position = scroll_info.nMin;
+	if (position > maximum_position)
+		position = maximum_position;
+
+	scroll_info.fMask = SIF_POS;
+	scroll_info.nPos = position;
+	SetScrollInfo(state->dialog, scroll_bar, &scroll_info, TRUE);
+	GetScrollInfo(state->dialog, scroll_bar, &scroll_info);
+	movement = old_position - scroll_info.nPos;
+	if (!movement)
 		return;
 
-	if (!get_obs_root(obs_root, PATH_BUFFER_SIZE)) {
-		initial_path[0] = L'\0';
+	ScrollWindowEx(state->dialog, scroll_bar == SB_HORZ ? movement : 0,
+		       scroll_bar == SB_VERT ? movement : 0, NULL, NULL, NULL, NULL,
+		       SW_ERASE | SW_INVALIDATE | SW_SCROLLCHILDREN);
+	UpdateWindow(state->dialog);
+}
+
+static void handle_settings_scroll(struct runtime_settings_state *state, int scroll_bar, unsigned int command)
+{
+	SCROLLINFO scroll_info = {
+		.cbSize = sizeof(scroll_info),
+		.fMask = SIF_ALL,
+	};
+	int position;
+
+	if (!GetScrollInfo(state->dialog, scroll_bar, &scroll_info))
+		return;
+	position = scroll_info.nPos;
+
+	switch (command) {
+	case SB_LINEUP:
+		position -= scale_setting(state, 24);
+		break;
+	case SB_LINEDOWN:
+		position += scale_setting(state, 24);
+		break;
+	case SB_PAGEUP:
+		position -= (int)scroll_info.nPage;
+		break;
+	case SB_PAGEDOWN:
+		position += (int)scroll_info.nPage;
+		break;
+	case SB_THUMBPOSITION:
+	case SB_THUMBTRACK:
+		position = scroll_info.nTrackPos;
+		break;
+	case SB_TOP:
+		position = scroll_info.nMin;
+		break;
+	case SB_BOTTOM:
+		position = scroll_info.nMax;
+		break;
+	default:
 		return;
 	}
 
-	if (join_path(saved_path, PATH_BUFFER_SIZE, obs_root, L"gstreamer") && path_is_directory(saved_path) &&
-	    copy_path(initial_path, initial_path_size, saved_path))
+	set_settings_scroll_position(state, scroll_bar, position);
+}
+
+static void ensure_settings_control_visible(struct runtime_settings_state *state, HWND control)
+{
+	RECT control_rect;
+	RECT client_rect;
+	SCROLLINFO scroll_info = {
+		.cbSize = sizeof(scroll_info),
+		.fMask = SIF_POS,
+	};
+	int margin = scale_setting(state, 8);
+	int position;
+
+	if (!GetWindowRect(control, &control_rect))
+		return;
+	MapWindowPoints(HWND_DESKTOP, state->dialog, (POINT *)(void *)&control_rect, 2);
+	GetClientRect(state->dialog, &client_rect);
+
+	if (state->vertical_scroll && GetScrollInfo(state->dialog, SB_VERT, &scroll_info)) {
+		position = scroll_info.nPos;
+		if (control_rect.top < margin)
+			position += control_rect.top - margin;
+		else if (control_rect.bottom > client_rect.bottom - margin)
+			position += control_rect.bottom - (client_rect.bottom - margin);
+		set_settings_scroll_position(state, SB_VERT, position);
+	}
+
+	if (!GetWindowRect(control, &control_rect))
+		return;
+	MapWindowPoints(HWND_DESKTOP, state->dialog, (POINT *)(void *)&control_rect, 2);
+	if (state->horizontal_scroll && GetScrollInfo(state->dialog, SB_HORZ, &scroll_info)) {
+		position = scroll_info.nPos;
+		if (control_rect.left < margin)
+			position += control_rect.left - margin;
+		else if (control_rect.right > client_rect.right - margin)
+			position += control_rect.right - (client_rect.right - margin);
+		set_settings_scroll_position(state, SB_HORZ, position);
+	}
+}
+
+static LRESULT CALLBACK settings_control_subclass_proc(HWND control, UINT message, WPARAM w_param, LPARAM l_param,
+						UINT_PTR subclass_id, DWORD_PTR reference_data)
+{
+	struct runtime_settings_state *state = (struct runtime_settings_state *)(void *)reference_data;
+
+	if (message == WM_SETFOCUS && state)
+		ensure_settings_control_visible(state, control);
+	else if (message == WM_KEYDOWN && state) {
+		bool control_scroll = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+		int control_id = GetDlgCtrlID(control);
+
+		if (state->vertical_scroll && control_id != IDC_RUNTIME_INVENTORY) {
+			if (w_param == VK_PRIOR) {
+				handle_settings_scroll(state, SB_VERT, SB_PAGEUP);
+				return 0;
+			}
+			if (w_param == VK_NEXT) {
+				handle_settings_scroll(state, SB_VERT, SB_PAGEDOWN);
+				return 0;
+			}
+			if (control_scroll && w_param == VK_HOME) {
+				handle_settings_scroll(state, SB_VERT, SB_TOP);
+				return 0;
+			}
+			if (control_scroll && w_param == VK_END) {
+				handle_settings_scroll(state, SB_VERT, SB_BOTTOM);
+				return 0;
+			}
+			if (control_scroll && w_param == VK_UP) {
+				handle_settings_scroll(state, SB_VERT, SB_LINEUP);
+				return 0;
+			}
+			if (control_scroll && w_param == VK_DOWN) {
+				handle_settings_scroll(state, SB_VERT, SB_LINEDOWN);
+				return 0;
+			}
+		}
+		if (state->horizontal_scroll && control_scroll && w_param == VK_LEFT) {
+			handle_settings_scroll(state, SB_HORZ, SB_LINEUP);
+			return 0;
+		}
+		if (state->horizontal_scroll && control_scroll && w_param == VK_RIGHT) {
+			handle_settings_scroll(state, SB_HORZ, SB_LINEDOWN);
+			return 0;
+		}
+	} else if (message == WM_NCDESTROY) {
+		RemoveWindowSubclass(control, settings_control_subclass_proc, subclass_id);
+	}
+
+	return DefSubclassProc(control, message, w_param, l_param);
+}
+
+static bool subclass_settings_control(struct runtime_settings_state *state, HWND control)
+{
+	return control && SetWindowSubclass(control, settings_control_subclass_proc, 1, (DWORD_PTR)(void *)state);
+}
+
+static bool create_settings_controls(struct runtime_settings_state *state)
+{
+	RECT client_rect;
+	HFONT template_font = (HFONT)SendMessageW(state->dialog, WM_GETFONT, 0, 0);
+	HFONT dialog_font;
+	LOGFONTW body_log_font = {0};
+	LOGFONTW heading_log_font = {0};
+	HWND control;
+	int margin;
+	int content_width;
+	int button_y;
+	int link_y;
+	int installer_y;
+	int note_y;
+	int list_y;
+	int list_height;
+
+	GetClientRect(state->dialog, &client_rect);
+	state->layout_width = state->horizontal_scroll ? scale_setting(state, 900) : client_rect.right;
+	state->layout_height = state->vertical_scroll ? scale_setting(state, 680) : client_rect.bottom;
+	margin = scale_setting(state, 20);
+	content_width = state->layout_width - (margin * 2);
+	button_y = state->layout_height - scale_setting(state, 48);
+	link_y = button_y - scale_setting(state, 42);
+	installer_y = link_y - scale_setting(state, 42);
+	note_y = installer_y - scale_setting(state, 40);
+	list_y = scale_setting(state, 244);
+	list_height = note_y - list_y - scale_setting(state, 8);
+
+	if (!template_font || !GetObjectW(template_font, sizeof(body_log_font), &body_log_font)) {
+		body_log_font.lfCharSet = DEFAULT_CHARSET;
+		body_log_font.lfQuality = CLEARTYPE_QUALITY;
+		copy_path(body_log_font.lfFaceName, LF_FACESIZE, L"Segoe UI");
+	}
+	body_log_font.lfHeight = -MulDiv(9, (int)(state->dpi ? state->dpi : 96), 72);
+	body_log_font.lfWidth = 0;
+	state->body_font = CreateFontIndirectW(&body_log_font);
+	dialog_font = state->body_font ? state->body_font : template_font;
+	if (dialog_font)
+		SendMessageW(state->dialog, WM_SETFONT, (WPARAM)dialog_font, TRUE);
+
+	heading_log_font = body_log_font;
+	if (dialog_font) {
+		heading_log_font.lfHeight = -scale_setting(state, 22);
+		heading_log_font.lfWeight = FW_SEMIBOLD;
+		state->heading_font = CreateFontIndirectW(&heading_log_font);
+	}
+
+	control = create_settings_control(
+		state->dialog, 0, L"STATIC", L"GStreamer runtime", SS_LEFT, margin, scale_setting(state, 16),
+		content_width, scale_setting(state, 28), -1, state->heading_font ? state->heading_font : dialog_font);
+	if (!control)
+		return false;
+
+	control = create_settings_control(
+		state->dialog, 0, L"STATIC",
+		L"Recommended: select the runtime root that directly contains bin, lib, and libexec "
+		L"(for example, ...\\gstreamer\\1.0\\mingw_x86_64). The outer gstreamer folder or its bin "
+		L"folder is also accepted and normalized automatically. Arbitrary subfolders are not searched.",
+		SS_LEFT, margin, scale_setting(state, 50), content_width, scale_setting(state, 62), -1,
+		dialog_font);
+	if (!control)
+		return false;
+
+	control = create_settings_control(state->dialog, 0, L"STATIC", L"Selected runtime root:", SS_LEFT, margin,
+					  scale_setting(state, 116), content_width, scale_setting(state, 18), -1,
+					  dialog_font);
+	if (!control)
+		return false;
+
+	state->path_edit = create_settings_control(state->dialog, WS_EX_CLIENTEDGE, L"EDIT", L"",
+						     ES_AUTOHSCROLL | ES_READONLY | WS_TABSTOP, margin,
+						     scale_setting(state, 136), content_width - scale_setting(state, 140),
+						     scale_setting(state, 26), IDC_RUNTIME_PATH, dialog_font);
+	control = create_settings_control(state->dialog, 0, L"BUTTON", L"Browse...", BS_PUSHBUTTON | WS_TABSTOP,
+					  state->layout_width - scale_setting(state, 140), scale_setting(state, 135),
+					  scale_setting(state, 120), scale_setting(state, 28), IDC_RUNTIME_BROWSE,
+					  dialog_font);
+	if (!state->path_edit || !control || !subclass_settings_control(state, state->path_edit) ||
+	    !subclass_settings_control(state, control))
+		return false;
+
+	state->version_label = create_settings_control(state->dialog, 0, L"STATIC", L"", SS_LEFT, margin,
+							 scale_setting(state, 174), content_width,
+							 scale_setting(state, 20), IDC_RUNTIME_VERSION, dialog_font);
+	state->active_label = create_settings_control(state->dialog, 0, L"STATIC", L"", SS_LEFT, margin,
+							scale_setting(state, 196), content_width,
+							scale_setting(state, 20), IDC_RUNTIME_ACTIVE, dialog_font);
+	state->summary_label = create_settings_control(state->dialog, 0, L"STATIC", L"", SS_LEFT, margin,
+							 scale_setting(state, 218), content_width,
+							 scale_setting(state, 20), IDC_RUNTIME_SUMMARY, dialog_font);
+	if (!state->version_label || !state->active_label || !state->summary_label)
+		return false;
+
+	state->inventory_list = create_settings_control(
+		state->dialog, WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+		LVS_REPORT | LVS_SINGLESEL | LVS_NOSORTHEADER | WS_TABSTOP, margin, list_y, content_width, list_height,
+		IDC_RUNTIME_INVENTORY, dialog_font);
+	if (!state->inventory_list || !subclass_settings_control(state, state->inventory_list))
+		return false;
+	ListView_SetExtendedListViewStyle(state->inventory_list,
+					  LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
+	insert_inventory_column(state->inventory_list, 0, L"Status", scale_setting(state, 145));
+	insert_inventory_column(state->inventory_list, 1, L"Required item",
+				content_width - scale_setting(state, 390));
+	insert_inventory_column(state->inventory_list, 2, L"Version", scale_setting(state, 240));
+
+	control = create_settings_control(
+		state->dialog, 0, L"STATIC",
+		L"Some MinGW files do not embed individual Windows versions; \"(runtime)\" uses the detected "
+		L"installer package version.",
+		SS_LEFT, margin, note_y, content_width, scale_setting(state, 34), -1, dialog_font);
+	if (!control)
+		return false;
+
+	control = create_settings_control(
+		state->dialog, 0, L"STATIC",
+		L"OBS-gstreamer requires MinGW x86_64. In setup choose \"Only runtime\". Development headers and "
+		L"debug symbols are not required (but installing them will not break the plug-in).",
+		SS_LEFT, margin, installer_y, content_width, scale_setting(state, 38), -1, dialog_font);
+	if (!control)
+		return false;
+
+	control = create_settings_control(
+		state->dialog, 0, WC_LINK,
+		L"<a href=\"https://gstreamer.freedesktop.org/download/#windows\">Open the official GStreamer "
+		L"Windows download page</a>",
+		WS_TABSTOP, margin, link_y, content_width, scale_setting(state, 24), IDC_RUNTIME_DOWNLOAD,
+		dialog_font);
+	if (!control) {
+		state->download_is_button = true;
+		control = create_settings_control(
+			state->dialog, 0, L"BUTTON", L"Open the official GStreamer Windows download page",
+			BS_PUSHBUTTON | WS_TABSTOP, margin, link_y, scale_setting(state, 390),
+			scale_setting(state, 30), IDC_RUNTIME_DOWNLOAD, dialog_font);
+	}
+	if (!control || !subclass_settings_control(state, control))
+		return false;
+
+	state->save_button = create_settings_control(state->dialog, 0, L"BUTTON", L"Save and Close",
+						       BS_DEFPUSHBUTTON | WS_TABSTOP,
+						       state->layout_width - scale_setting(state, 300), button_y,
+						       scale_setting(state, 135), scale_setting(state, 30), IDOK,
+						       dialog_font);
+	control = create_settings_control(state->dialog, 0, L"BUTTON", L"Close",
+					  BS_PUSHBUTTON | WS_TABSTOP,
+					  state->layout_width - scale_setting(state, 155),
+					  button_y, scale_setting(state, 135), scale_setting(state, 30), IDCANCEL,
+					  dialog_font);
+	if (!subclass_settings_control(state, state->save_button) || !subclass_settings_control(state, control))
+		return false;
+	configure_settings_scrollbars(state);
+	state->controls_created = true;
+	return true;
+}
+
+static void destroy_settings_controls(struct runtime_settings_state *state)
+{
+	HWND child;
+
+	state->controls_created = false;
+	while ((child = GetWindow(state->dialog, GW_CHILD)) != NULL)
+		DestroyWindow(child);
+	if (state->heading_font) {
+		DeleteObject(state->heading_font);
+		state->heading_font = NULL;
+	}
+	if (state->body_font) {
+		SendMessageW(state->dialog, WM_SETFONT, 0, FALSE);
+		DeleteObject(state->body_font);
+		state->body_font = NULL;
+	}
+	state->path_edit = NULL;
+	state->version_label = NULL;
+	state->active_label = NULL;
+	state->summary_label = NULL;
+	state->inventory_list = NULL;
+	state->save_button = NULL;
+	state->download_is_button = false;
+}
+
+static bool recreate_settings_controls_for_dpi(struct runtime_settings_state *state, UINT dpi,
+						const RECT *suggested_rect)
+{
+	HWND focused_control = GetFocus();
+	int focused_id = focused_control ? GetDlgCtrlID(focused_control) : 0;
+
+	destroy_settings_controls(state);
+	state->dpi = dpi ? dpi : 96;
+	size_settings_dialog_for_anchor(state, suggested_rect);
+	if (!create_settings_controls(state))
+		return false;
+	refresh_runtime_inventory(state);
+	if (focused_id > 0) {
+		focused_control = GetDlgItem(state->dialog, focused_id);
+		if (focused_control)
+			SetFocus(focused_control);
+	}
+	return true;
+}
+
+static void browse_for_runtime(struct runtime_settings_state *state)
+{
+	wchar_t selected_path[PATH_BUFFER_SIZE];
+	wchar_t selected_root[PATH_BUFFER_SIZE];
+	wchar_t selected_bin[PATH_BUFFER_SIZE];
+	enum folder_pick_result pick_result =
+		pick_runtime_folder(state->dialog, state->draft_root, selected_path, PATH_BUFFER_SIZE);
+
+	if (pick_result == FOLDER_PICK_CANCELLED)
+		return;
+	if (pick_result == FOLDER_PICK_ERROR) {
+		MessageBoxW(state->dialog, L"Windows could not open the folder selector. No setting was changed.",
+			    L"OBS-gstreamer settings", MB_OK | MB_ICONERROR);
+		return;
+	}
+
+	if (!resolve_runtime_root_for_display(selected_path, selected_root, PATH_BUFFER_SIZE, selected_bin,
+					      PATH_BUFFER_SIZE)) {
+		MessageBoxW(state->dialog, L"The selected folder path could not be read.",
+			    L"OBS-gstreamer settings", MB_OK | MB_ICONERROR);
+		return;
+	}
+
+	copy_path(state->draft_root, PATH_BUFFER_SIZE, selected_root);
+	copy_path(state->draft_bin, PATH_BUFFER_SIZE, selected_bin);
+	refresh_runtime_inventory(state);
+}
+
+static void save_settings_and_close(struct runtime_settings_state *state)
+{
+	bool setting_needs_write;
+
+	if (!state->draft_valid)
 		return;
 
-	copy_path(initial_path, initial_path_size, obs_root);
+	setting_needs_write = !state->saved_baseline_valid || state->dirty;
+	if (setting_needs_write && !save_runtime(state->draft_root, &state->saved_relative)) {
+		MessageBoxW(state->dialog, L"OBS could not save the GStreamer runtime setting.",
+			    L"OBS-gstreamer settings", MB_OK | MB_ICONERROR);
+		return;
+	}
+
+	state->accepted = true;
+	state->saved = setting_needs_write;
+	state->override_blocks_selected =
+		state->override_active && !paths_equal(state->draft_root, state->override_root);
+	state->restart_required = !state->core_was_ready || !paths_equal(state->draft_root, state->active_root);
+	EndDialog(state->dialog, IDOK);
+}
+
+static void open_gstreamer_download_page(HWND owner)
+{
+	INT_PTR result =
+		(INT_PTR)ShellExecuteW(owner, L"open", GSTREAMER_DOWNLOAD_URL, NULL, NULL, SW_SHOWNORMAL);
+
+	if (result <= 32)
+		MessageBoxW(owner, L"Windows could not open the GStreamer download page.",
+			    L"OBS-gstreamer settings", MB_OK | MB_ICONERROR);
+}
+
+static INT_PTR handle_settings_notification(struct runtime_settings_state *state, NMHDR *notification)
+{
+	if (notification->idFrom == IDC_RUNTIME_DOWNLOAD &&
+	    (notification->code == NM_CLICK || notification->code == NM_RETURN)) {
+		open_gstreamer_download_page(state->dialog);
+		return TRUE;
+	}
+
+	if (notification->idFrom == IDC_RUNTIME_INVENTORY && notification->code == NM_CUSTOMDRAW) {
+		NMLVCUSTOMDRAW *custom_draw = (NMLVCUSTOMDRAW *)notification;
+
+		if (custom_draw->nmcd.dwDrawStage == CDDS_PREPAINT)
+			return CDRF_NOTIFYITEMDRAW;
+		if (custom_draw->nmcd.dwDrawStage == CDDS_ITEMPREPAINT)
+			return CDRF_NOTIFYSUBITEMDRAW;
+		if ((custom_draw->nmcd.dwDrawStage & CDDS_SUBITEM) && custom_draw->iSubItem == 0) {
+			custom_draw->clrText = custom_draw->nmcd.lItemlParam ? RGB(0, 128, 0) : RGB(192, 0, 0);
+			return CDRF_NEWFONT;
+		}
+	}
+
+	return 0;
+}
+
+static INT_PTR CALLBACK runtime_settings_dialog_proc(HWND dialog, UINT message, WPARAM w_param, LPARAM l_param)
+{
+	struct runtime_settings_state *state =
+		(struct runtime_settings_state *)(void *)GetWindowLongPtrW(dialog, DWLP_USER);
+
+	switch (message) {
+	case WM_INITDIALOG:
+		state = (struct runtime_settings_state *)(void *)l_param;
+		SetWindowLongPtrW(dialog, DWLP_USER, (LONG_PTR)(void *)state);
+		state->dialog = dialog;
+		center_settings_dialog(state, GetWindow(dialog, GW_OWNER));
+		if (!create_settings_controls(state)) {
+			MessageBoxW(dialog, L"The settings window could not be created.", L"OBS-gstreamer settings",
+				    MB_OK | MB_ICONERROR);
+			EndDialog(dialog, IDCANCEL);
+			return TRUE;
+		}
+		refresh_runtime_inventory(state);
+		SendMessageW(state->path_edit, EM_SETSEL, 0, 0);
+		SetFocus(state->inventory_list);
+		return FALSE;
+
+	case WM_DPICHANGED:
+		if (state && l_param) {
+			RECT suggested_rect = *(const RECT *)(const void *)l_param;
+			UINT new_dpi = HIWORD(w_param);
+
+			if (!state->controls_created) {
+				state->dpi = new_dpi ? new_dpi : 96;
+				state->initial_dpi_changed = true;
+				return TRUE;
+			}
+			if (!recreate_settings_controls_for_dpi(state, new_dpi, &suggested_rect)) {
+				MessageBoxW(dialog, L"The settings window could not adjust to the new display scale.",
+					    L"OBS-gstreamer settings", MB_OK | MB_ICONERROR);
+				EndDialog(dialog, IDCANCEL);
+			}
+			return TRUE;
+		}
+		break;
+
+	case WM_COMMAND:
+		if (!state)
+			return FALSE;
+		switch (LOWORD(w_param)) {
+		case IDC_RUNTIME_BROWSE:
+			if (HIWORD(w_param) == BN_CLICKED)
+				browse_for_runtime(state);
+			return TRUE;
+		case IDC_RUNTIME_DOWNLOAD:
+			if (state->download_is_button && HIWORD(w_param) == BN_CLICKED)
+				open_gstreamer_download_page(dialog);
+			return TRUE;
+		case IDOK:
+			if (HIWORD(w_param) == BN_CLICKED)
+				save_settings_and_close(state);
+			return TRUE;
+		case IDCANCEL:
+			EndDialog(dialog, IDCANCEL);
+			return TRUE;
+		}
+		break;
+
+	case WM_HSCROLL:
+		if (state && state->horizontal_scroll) {
+			handle_settings_scroll(state, SB_HORZ, LOWORD(w_param));
+			return TRUE;
+		}
+		break;
+
+	case WM_VSCROLL:
+		if (state && state->vertical_scroll) {
+			handle_settings_scroll(state, SB_VERT, LOWORD(w_param));
+			return TRUE;
+		}
+		break;
+
+	case WM_MOUSEWHEEL:
+		if (state && state->vertical_scroll) {
+			SCROLLINFO scroll_info = {
+				.cbSize = sizeof(scroll_info),
+				.fMask = SIF_POS,
+			};
+			if (GetScrollInfo(dialog, SB_VERT, &scroll_info)) {
+				int wheel_delta = GET_WHEEL_DELTA_WPARAM(w_param);
+				int movement = MulDiv(wheel_delta, scale_setting(state, 72), WHEEL_DELTA);
+				set_settings_scroll_position(state, SB_VERT, scroll_info.nPos - movement);
+			}
+			return TRUE;
+		}
+		break;
+
+	case WM_NOTIFY:
+		if (state) {
+			INT_PTR result = handle_settings_notification(state, (NMHDR *)(void *)l_param);
+			if (result) {
+				SetWindowLongPtrW(dialog, DWLP_MSGRESULT, result);
+				return TRUE;
+			}
+		}
+		break;
+
+	case WM_CTLCOLORSTATIC:
+		if (state && (HWND)l_param == state->summary_label) {
+			SetTextColor((HDC)w_param, state->draft_valid ? RGB(0, 128, 0) : RGB(192, 0, 0));
+			SetBkMode((HDC)w_param, TRANSPARENT);
+			return (INT_PTR)GetSysColorBrush(COLOR_3DFACE);
+		}
+		break;
+
+	case WM_CLOSE:
+		EndDialog(dialog, IDCANCEL);
+		return TRUE;
+
+	case WM_NCDESTROY:
+		if (state && state->heading_font) {
+			DeleteObject(state->heading_font);
+			state->heading_font = NULL;
+		}
+		if (state && state->body_font) {
+			SendMessageW(dialog, WM_SETFONT, 0, FALSE);
+			DeleteObject(state->body_font);
+			state->body_font = NULL;
+		}
+		break;
+	}
+
+	return FALSE;
+}
+
+static WORD *append_dialog_template_string(WORD *destination, const wchar_t *text)
+{
+	while (*text)
+		*destination++ = (WORD)*text++;
+	*destination++ = 0;
+	return destination;
+}
+
+static DLGTEMPLATE *initialize_settings_dialog_template(union runtime_dialog_template_buffer *buffer)
+{
+	DLGTEMPLATE *dialog_template = (DLGTEMPLATE *)(void *)buffer->data;
+	WORD *template_data;
+
+	ZeroMemory(buffer, sizeof(*buffer));
+	dialog_template->style =
+		WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_HSCROLL | WS_VSCROLL | DS_MODALFRAME | DS_SETFONT;
+	dialog_template->dwExtendedStyle = 0;
+	dialog_template->cdit = 0;
+	dialog_template->x = 0;
+	dialog_template->y = 0;
+	dialog_template->cx = 600;
+	dialog_template->cy = 460;
+
+	template_data = (WORD *)(dialog_template + 1);
+	*template_data++ = 0;
+	*template_data++ = 0;
+	template_data = append_dialog_template_string(template_data, L"OBS-gstreamer settings");
+	*template_data++ = 9;
+	append_dialog_template_string(template_data, L"Segoe UI");
+	return dialog_template;
+}
+
+static HINSTANCE get_bootstrap_instance(void)
+{
+	HMODULE bootstrap_module = NULL;
+
+	GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			   (LPCWSTR)(const void *)&runtime_settings_dialog_proc, &bootstrap_module);
+	return (HINSTANCE)bootstrap_module;
 }
 
 static void runtime_settings_callback(void *private_data)
 {
-	wchar_t initial_path[PATH_BUFFER_SIZE];
-	wchar_t selected_path[PATH_BUFFER_SIZE];
-	wchar_t root_path[PATH_BUFFER_SIZE];
-	wchar_t bin_path[PATH_BUFFER_SIZE];
-	wchar_t missing_path[PATH_BUFFER_SIZE] = {0};
-	wchar_t message[PATH_BUFFER_SIZE];
+	struct runtime_settings_state state = {0};
+	union runtime_dialog_template_buffer template_buffer;
+	INITCOMMONCONTROLSEX common_controls = {
+		.dwSize = sizeof(common_controls),
+		.dwICC = ICC_LISTVIEW_CLASSES,
+	};
 	HWND owner = get_obs_window();
-	bool saved_relative;
-	bool already_active;
-	enum runtime_validation_result validation_result;
-	int length;
+	DLGTEMPLATE *dialog_template;
+	INT_PTR result;
 
 	UNUSED_PARAMETER(private_data);
-	get_picker_initial_path(initial_path, PATH_BUFFER_SIZE);
-
-	enum folder_pick_result pick_result =
-		pick_runtime_folder(owner, initial_path, selected_path, PATH_BUFFER_SIZE);
-	if (pick_result == FOLDER_PICK_CANCELLED)
+	if (!InitCommonControlsEx(&common_controls)) {
+		MessageBoxW(owner, L"Windows could not initialize the settings controls.", L"OBS-gstreamer settings",
+			    MB_OK | MB_ICONERROR);
 		return;
-	if (pick_result == FOLDER_PICK_ERROR) {
-		MessageBoxW(owner, L"Windows could not open the folder selector. No setting was changed.",
-			    L"GStreamer Runtime", MB_OK | MB_ICONERROR);
+	}
+	initialize_settings_root(&state);
+	dialog_template = initialize_settings_dialog_template(&template_buffer);
+	result = DialogBoxIndirectParamW(get_bootstrap_instance(), dialog_template, owner, runtime_settings_dialog_proc,
+					 (LPARAM)(void *)&state);
+	if (result == -1) {
+		log_windows_error("creating the OBS-gstreamer settings window", GetLastError());
+		MessageBoxW(owner, L"Windows could not create the OBS-gstreamer settings window.",
+			    L"OBS-gstreamer settings", MB_OK | MB_ICONERROR);
 		return;
 	}
 
-	if (!try_runtime_root(selected_path, root_path, PATH_BUFFER_SIZE, bin_path, PATH_BUFFER_SIZE)) {
+	if (!state.accepted)
+		return;
+
+	if (state.saved)
+		loader_blog(LOG_INFO, "[obs-gstreamer] saved GStreamer runtime: %ls (%s)", state.draft_root,
+			    state.saved_relative ? "portable-relative" : "absolute");
+	if (state.override_blocks_selected)
 		MessageBoxW(owner,
-			    L"That folder does not contain a 64-bit MinGW GStreamer runtime.\n\n"
-			    L"Select the GStreamer folder, its 1.0\\mingw_x86_64 folder, or its bin folder.",
-			    L"GStreamer Runtime Not Found", MB_OK | MB_ICONWARNING);
-		return;
-	}
-
-	validation_result = validate_runtime_tree(root_path, bin_path, missing_path, PATH_BUFFER_SIZE);
-	if (validation_result != RUNTIME_VALID) {
-		if (validation_result == RUNTIME_WRONG_ARCHITECTURE) {
-			length = swprintf(message, PATH_BUFFER_SIZE,
-					  L"The selected folder is not a 64-bit GStreamer runtime.\n\nFile:\n%ls\n\n"
-					  L"Install the MinGW 64-bit runtime, then select it again.",
-					  missing_path);
-			MessageBoxW(owner, length >= 0 ? message : L"The selected runtime is not 64-bit.",
-				    L"Wrong GStreamer Architecture", MB_OK | MB_ICONWARNING);
-			return;
-		}
-
-		length = swprintf(message, PATH_BUFFER_SIZE,
-				  L"The selected GStreamer installation is incomplete.\n\nMissing:\n%ls\n\n"
-				  L"Install or copy the complete MinGW 64-bit runtime, then select it again.",
-				  missing_path);
-		MessageBoxW(owner, length >= 0 ? message : L"The selected GStreamer installation is incomplete.",
-			    L"Incomplete GStreamer Runtime", MB_OK | MB_ICONWARNING);
-		return;
-	}
-
-	if (!save_runtime(root_path, &saved_relative)) {
-		MessageBoxW(owner, L"OBS could not save the GStreamer runtime setting. No setting was changed.",
-			    L"GStreamer Runtime", MB_OK | MB_ICONERROR);
-		return;
-	}
-
-	already_active = core_ready && _wcsicmp(active_runtime_root, root_path) == 0;
-	length = swprintf(message, PATH_BUFFER_SIZE,
-			  already_active
-				  ? L"This GStreamer runtime is already active.\n\n%ls\n\n"
-				    L"The setting was saved %ls."
-				  : L"GStreamer runtime saved.\n\n%ls\n\n"
-				    L"Restart OBS to activate it. The setting was saved %ls.",
-			  root_path, saved_relative ? L"relative to the OBS folder for portable use" : L"as an absolute path");
-	MessageBoxW(owner, length >= 0 ? message : L"The GStreamer runtime setting was saved.",
-		    L"GStreamer Runtime", MB_OK | MB_ICONINFORMATION);
-
-	loader_blog(LOG_INFO, "[obs-gstreamer] saved GStreamer runtime: %ls (%s)", root_path,
-		    saved_relative ? "portable-relative" : "absolute");
+			    L"The GStreamer location was saved, but OBS_GSTREAMER_BIN currently overrides it.\n\n"
+			    L"Remove or update that environment variable, then close and reopen OBS Studio. "
+			    L"A Windows restart is not required.",
+			    L"GStreamer environment override is active", MB_OK | MB_ICONWARNING);
+	else if (state.restart_required)
+		MessageBoxW(owner,
+			    L"The GStreamer location was saved.\n\nClose and reopen OBS Studio to activate it. "
+			    L"A Windows restart is not required.",
+			    L"Restart OBS Studio", MB_OK | MB_ICONINFORMATION);
 }
 
 static bool register_runtime_tools_menu(void)
@@ -879,7 +1950,7 @@ static bool register_runtime_tools_menu(void)
 		return false;
 	}
 
-	add_tools_menu_item("GStreamer Runtime Settings...", runtime_settings_callback, NULL);
+	add_tools_menu_item("OBS-gstreamer settings", runtime_settings_callback, NULL);
 	tools_menu_registered = true;
 	return true;
 }
@@ -901,8 +1972,8 @@ bool obs_module_load(void)
 
 	if (!find_gstreamer_runtime(gstreamer_root, PATH_BUFFER_SIZE, gstreamer_bin, PATH_BUFFER_SIZE)) {
 		loader_blog(LOG_WARNING,
-			    "[obs-gstreamer] GStreamer features are inactive. Use Tools > GStreamer Runtime "
-			    "Settings, then restart OBS.");
+			    "[obs-gstreamer] GStreamer features are inactive. Use Tools > OBS-gstreamer settings, "
+			    "then restart OBS.");
 		return true;
 	}
 
@@ -982,8 +2053,8 @@ fail:
 
 unavailable:
 	loader_blog(LOG_WARNING,
-		    "[obs-gstreamer] Bootstrap loaded in configuration-only mode. Use Tools > GStreamer Runtime "
-		    "Settings, then restart OBS.");
+		    "[obs-gstreamer] Bootstrap loaded in configuration-only mode. Use Tools > OBS-gstreamer "
+		    "settings, then restart OBS.");
 	return true;
 }
 

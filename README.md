@@ -34,15 +34,34 @@ runtime**. Adding GStreamer to `PATH` is not required.
 To select the runtime:
 
 1. Start OBS.
-2. Open **Tools > GStreamer Runtime Settings...**
-3. Select the GStreamer installation folder.
-4. Restart OBS to activate it.
+2. Open **Tools > OBS-gstreamer settings**.
+3. Review the selected location, detected release, and required-component
+   inventory.
+4. If needed, choose **Browse...** and select the GStreamer installation
+   folder.
+5. Choose **Save and Close**. Restart OBS if the plug-in reports that the
+   effective location changed.
 
-The selector accepts the runtime root containing `bin`, `lib`, and `libexec`;
-the runtime's `bin` folder; or an outer GStreamer folder containing
-`1.0\mingw_x86_64`. Before saving, it verifies the required DLLs, plugin
-directory, and plugin scanner. If no valid runtime is available, the bootstrap
-stays loaded in configuration-only mode so the Tools menu remains available.
+The recommended selection is the runtime root that directly contains `bin`,
+`lib`, and `libexec`, for example
+`C:\AEN_OBS_portable\gstreamer\1.0\mingw_x86_64`. The selector also accepts
+that runtime's `bin` folder or the outer `gstreamer` folder and normalizes it to
+the runtime root. It checks only these standard layouts; it does not recurse
+through arbitrary subfolders.
+
+The settings window verifies every required DLL, the GStreamer plug-in
+directory, and the 64-bit plug-in scanner. Each item is marked as found or
+missing and its Windows file version is shown when embedded. Some MinGW
+GStreamer files do not embed an individual version, so the window labels the
+detected installer-package version as `(runtime)` instead. The setting cannot
+be saved until all required components are usable. If no valid runtime is
+available, the bootstrap remains loaded in configuration-only mode so the
+Tools menu remains available.
+
+Download the official **MinGW x86_64** installer from the [GStreamer Windows
+download page]. During setup, choose **Only runtime**. Development headers and
+debug symbols are not required, although installing them does not prevent the
+plug-in from working. Keep the installed directory structure intact.
 
 For a portable setup, keep the complete runtime tree below the OBS folder in
 either of these layouts:
@@ -87,7 +106,8 @@ flatpak install com.obsproject.Studio.Plugin.Gstreamer
 ```
 
 [OBS Studio]: https://obsproject.com/
-[GStreamer run-time]: https://gstreamer.freedesktop.org/data/pkg/windows/
+[GStreamer run-time]: https://gstreamer.freedesktop.org/download/#windows
+[GStreamer Windows download page]: https://gstreamer.freedesktop.org/download/#windows
 [Macports]: https://www.macports.org/
 
 Usage
