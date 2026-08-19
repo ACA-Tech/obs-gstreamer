@@ -852,9 +852,20 @@ void gstreamer_source_update(void *data, obs_data_t *settings)
 	start(data);
 }
 
-void gstreamer_source_show(void *data)
+void gstreamer_source_show(void *user_data)
 {
-	if (((data_t *)data)->pipe == NULL)
+	data_t *data = user_data;
+	bool needs_start;
+
+	// Called by OBS, not on the GStreamer thread, so this read needs the
+	// same lock as the other cross-thread readers. The lock is released
+	// before start(), which blocks on data->cond until the new thread has
+	// run create_pipeline() -- and create_pipeline() takes pipe_mutex.
+	g_mutex_lock(&data->pipe_mutex);
+	needs_start = data->pipe == NULL;
+	g_mutex_unlock(&data->pipe_mutex);
+
+	if (needs_start)
 		start(data);
 }
 
