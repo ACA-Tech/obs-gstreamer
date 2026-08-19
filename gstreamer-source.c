@@ -40,6 +40,11 @@ typedef struct {
 	GMainLoop *loop;
 	GMutex mutex;
 	GCond cond;
+	// Guards `pipe` and `clock` only. The OBS UI thread reads `pipe` (see
+	// gstreamer_source_get_time/_get_duration) while the GStreamer thread
+	// may be destroying it. `mutex` above is used for the startup handshake
+	// and must not be reused here.
+	GMutex pipe_mutex;
 } data_t;
 
 static void create_pipeline(data_t *data);
@@ -56,8 +61,21 @@ static void timeout_destroy(gpointer user_data)
 static gboolean pipeline_destroy(gpointer user_data)
 {
 	data_t *data = user_data;
+	GstElement *pipe;
+	GstClock *clock;
 
-	if (!data->pipe)
+	// Detach the pipeline from the shared struct *before* dropping our
+	// reference. Otherwise data->pipe still points at the element while it
+	// is being freed, and a concurrent reader on the OBS UI thread can
+	// dereference it -- see gstreamer_source_get_time().
+	g_mutex_lock(&data->pipe_mutex);
+	pipe = data->pipe;
+	clock = data->clock;
+	data->pipe = NULL;
+	data->clock = NULL;
+	g_mutex_unlock(&data->pipe_mutex);
+
+	if (!pipe)
 		return G_SOURCE_REMOVE;
 
 	// reset OBS media flags
@@ -66,19 +84,17 @@ static gboolean pipeline_destroy(gpointer user_data)
 	data->buffering = false;
 
 	// stop the bus_callback
-	GstBus *bus = gst_element_get_bus(data->pipe);
+	GstBus *bus = gst_element_get_bus(pipe);
 	gst_bus_remove_watch(bus);
 	gst_object_unref(bus);
 
 	// set state to GST_STATE_NULL here and _only_ here, just before
-	// unreferencing data->pipe
-	gst_element_set_state(data->pipe, GST_STATE_NULL);
+	// unreferencing the pipeline
+	gst_element_set_state(pipe, GST_STATE_NULL);
 
-	gst_object_unref(data->pipe);
-	if (data->clock != NULL)
-		gst_object_unref(data->clock);
-	data->pipe = NULL;
-	data->clock = NULL;
+	gst_object_unref(pipe);
+	if (clock != NULL)
+		gst_object_unref(clock);
 
 	return G_SOURCE_REMOVE;
 }
@@ -383,31 +399,51 @@ enum obs_media_state gstreamer_source_get_state(void *user_data)
 int64_t gstreamer_source_get_time(void *user_data)
 {
 	data_t *data = user_data;
+	GstElement *pipe;
 	int64_t position;
+	int64_t result = 0;
 
-	if (!data->pipe)
+	// Called from the OBS UI thread. Take a strong reference while holding
+	// the lock so the element cannot be freed between the NULL check and
+	// the query -- the pattern from GStreamer's MT-refcounting design doc.
+	g_mutex_lock(&data->pipe_mutex);
+	pipe = data->pipe != NULL ? gst_object_ref(data->pipe) : NULL;
+	g_mutex_unlock(&data->pipe_mutex);
+
+	if (pipe == NULL)
 		return 0;
 
-	if (gst_element_query_position(data->pipe, GST_FORMAT_TIME, &position))
+	if (gst_element_query_position(pipe, GST_FORMAT_TIME, &position))
 		if (GST_CLOCK_TIME_IS_VALID(position))
-			return GST_TIME_AS_MSECONDS(position);
+			result = GST_TIME_AS_MSECONDS(position);
 
-	return 0;
+	gst_object_unref(pipe);
+
+	return result;
 }
 
 int64_t gstreamer_source_get_duration(void *user_data)
 {
 	data_t *data = user_data;
+	GstElement *pipe;
 	int64_t duration;
+	int64_t result = 0;
 
-	if (!data->pipe)
+	// Called from the OBS UI thread -- see gstreamer_source_get_time().
+	g_mutex_lock(&data->pipe_mutex);
+	pipe = data->pipe != NULL ? gst_object_ref(data->pipe) : NULL;
+	g_mutex_unlock(&data->pipe_mutex);
+
+	if (pipe == NULL)
 		return 0;
 
-	if (gst_element_query_duration(data->pipe, GST_FORMAT_TIME, &duration))
+	if (gst_element_query_duration(pipe, GST_FORMAT_TIME, &duration))
 		if (GST_CLOCK_TIME_IS_VALID(duration))
-			return GST_TIME_AS_MSECONDS(duration);
+			result = GST_TIME_AS_MSECONDS(duration);
 
-	return 0;
+	gst_object_unref(pipe);
+
+	return result;
 }
 
 static gboolean pipeline_pause(gpointer user_data)
@@ -539,8 +575,13 @@ static void create_pipeline(data_t *data)
 		"%s",
 		obs_data_get_string(data->settings, "pipeline"));
 
-	data->pipe = gst_parse_launch(pipeline, &err);
+	GstElement *new_pipe = gst_parse_launch(pipeline, &err);
 	g_free(pipeline);
+
+	// Publish under the lock so readers see either NULL or a live element.
+	g_mutex_lock(&data->pipe_mutex);
+	data->pipe = new_pipe;
+	g_mutex_unlock(&data->pipe_mutex);
 	if (err != NULL) {
 		const char *source_name = obs_source_get_name(data->source);
 		blog(LOG_ERROR, "[obs-gstreamer] %s: Cannot start pipeline: %s", source_name, err->message);
@@ -684,6 +725,7 @@ void *gstreamer_source_create(obs_data_t *settings, obs_source_t *source)
 	data->settings = settings;
 
 	g_mutex_init(&data->mutex);
+	g_mutex_init(&data->pipe_mutex);
 	g_cond_init(&data->cond);
 
 	if (obs_data_get_bool(settings, "stop_on_hide") == false)
@@ -712,6 +754,7 @@ void gstreamer_source_destroy(void *user_data)
 	stop(data);
 
 	g_mutex_clear(&data->mutex);
+	g_mutex_clear(&data->pipe_mutex);
 	g_cond_clear(&data->cond);
 
 	g_free(data);
